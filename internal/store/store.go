@@ -187,6 +187,9 @@ func (s *Store) Init(ctx context.Context) error {
 			return fmt.Errorf("init schema: %w", err)
 		}
 	}
+	if err := s.ensureColumn(ctx, "stored_at", "BIGINT", "BIGINT"); err != nil {
+		return fmt.Errorf("init schema: %w", err)
+	}
 	if err := s.ensureMediaColumn(ctx); err != nil {
 		return fmt.Errorf("init schema (media column): %w", err)
 	}
@@ -197,8 +200,13 @@ func (s *Store) Init(ctx context.Context) error {
 // messages) to the messages table if it isn't there yet — idempotent on both
 // Postgres and SQLite so it upgrades pre-existing databases in place.
 func (s *Store) ensureMediaColumn(ctx context.Context) error {
+	return s.ensureColumn(ctx, "media", "BYTEA", "BLOB")
+}
+
+// ensureColumn adds a column to messages if it is missing (constant names only).
+func (s *Store) ensureColumn(ctx context.Context, col, pgType, sqliteType string) error {
 	if s.isPG {
-		_, err := s.db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN IF NOT EXISTS media BYTEA`)
+		_, err := s.db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN IF NOT EXISTS `+col+` `+pgType)
 		return err
 	}
 	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(messages)`)
@@ -216,7 +224,7 @@ func (s *Store) ensureMediaColumn(ctx context.Context) error {
 		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
 			return err
 		}
-		if name == "media" {
+		if name == col {
 			has = true
 		}
 	}
@@ -224,7 +232,7 @@ func (s *Store) ensureMediaColumn(ctx context.Context) error {
 		return err
 	}
 	if !has {
-		_, err = s.db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN media BLOB`)
+		_, err = s.db.ExecContext(ctx, `ALTER TABLE messages ADD COLUMN `+col+` `+sqliteType)
 		return err
 	}
 	return nil
@@ -256,12 +264,12 @@ type Chat struct {
 
 // SaveMessage upserts a message and bumps its chat's last-activity timestamp.
 func (s *Store) SaveMessage(ctx context.Context, account string, m Message) error {
-	up := `INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media)
-		VALUES (?,?,?,?,?,?,?,?,?)
+	up := `INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media,stored_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT (account_jid,id) DO UPDATE SET body=excluded.body, media_type=excluded.media_type,
 			media=COALESCE(excluded.media, messages.media)`
 	if _, err := s.db.ExecContext(ctx, s.reb(up),
-		account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto); err != nil {
+		account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto, time.Now().UnixMilli()); err != nil {
 		return err
 	}
 	ch := `INSERT INTO chats (account_jid,jid,name,last_ts) VALUES (?,?,NULLIF(?,''),?)
@@ -278,11 +286,11 @@ func (s *Store) SaveMessage(ctx context.Context, account string, m Message) erro
 // upserts the body, so a late placeholder would overwrite the decrypted text —
 // this one leaves an existing row untouched.
 func (s *Store) SavePlaceholder(ctx context.Context, account string, m Message) error {
-	up := `INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media)
-		VALUES (?,?,?,?,?,?,?,?,?)
+	up := `INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media,stored_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT (account_jid,id) DO NOTHING`
 	if _, err := s.db.ExecContext(ctx, s.reb(up),
-		account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto); err != nil {
+		account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto, time.Now().UnixMilli()); err != nil {
 		return err
 	}
 	ch := `INSERT INTO chats (account_jid,jid,last_ts) VALUES (?,?,?)
@@ -307,8 +315,8 @@ func (s *Store) SaveHistoryBatch(ctx context.Context, account string, msgs []Mes
 	defer func() { _ = tx.Rollback() }()
 
 	msgStmt, err := tx.PrepareContext(ctx, s.reb(`
-		INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media)
-		VALUES (?,?,?,?,?,?,?,?,?)
+		INSERT INTO messages (account_jid,id,chat_jid,sender_jid,from_me,ts,body,media_type,media,stored_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT (account_jid,id) DO UPDATE SET
 			chat_jid = excluded.chat_jid,
 			body = CASE
@@ -333,7 +341,7 @@ func (s *Store) SaveHistoryBatch(ctx context.Context, account string, msgs []Mes
 			continue
 		}
 		if _, err := msgStmt.ExecContext(ctx,
-			account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto,
+			account, m.ID, m.ChatJID, m.SenderJID, m.FromMe, m.TS, m.Body, m.MediaType, m.MediaProto, time.Now().UnixMilli(),
 		); err != nil {
 			return err
 		}
@@ -540,6 +548,17 @@ func (s *Store) ListMessagesForJIDs(ctx context.Context, account string, chatJID
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// DeleteMessagesBefore deletes stored messages sent before tsMillis that were
+// stored before storedBefore (rows from before stored_at existed count as
+// stored long ago), and reports how many went.
+func (s *Store) DeleteMessagesBefore(ctx context.Context, tsMillis, storedBefore int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx, s.reb(`DELETE FROM messages WHERE ts < ? AND COALESCE(stored_at,0) < ?`), tsMillis, storedBefore)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // OldestMessage returns the oldest stored message across `chatJIDs` for

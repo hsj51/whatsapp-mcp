@@ -161,6 +161,27 @@ func TestRegisteredClientsAreCapped(t *testing.T) {
 	}
 }
 
+func TestRegisteredClientsSurviveRestart(t *testing.T) {
+	db := newTestDB(t)
+	st := NewStore(testJWTSecret, testIssuer, testResource, db, nil)
+	if err := st.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c := st.RegisterClient([]string{loopbackURI, "https://claude.ai/api/mcp/auth_callback"}, "Claude Code")
+
+	restarted := NewStore(testJWTSecret, testIssuer, testResource, db, nil)
+	if err := restarted.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := restarted.Client(c.ID)
+	if !ok || got.Name != "Claude Code" || len(got.RedirectURIs) != 2 || got.RedirectURIs[1] != "https://claude.ai/api/mcp/auth_callback" {
+		t.Fatalf("client after restart = %+v, %v", got, ok)
+	}
+	if _, ok := restarted.Client("wa_unknown"); ok {
+		t.Fatal("an unknown client must stay unknown")
+	}
+}
+
 func authorizeURL(clientID, redirect, resource string) string {
 	q := url.Values{
 		"response_type":         {"code"},

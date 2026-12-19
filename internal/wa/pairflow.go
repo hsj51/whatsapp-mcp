@@ -79,6 +79,16 @@ func (m *Manager) StartFlow(flowID string) (*PairFlow, error) {
 				f.qrCode = evt.Code
 				f.mu.Unlock()
 			case "success":
+				if m.pairApprover != nil {
+					if err := m.pairApprover(flowID, accountKey(cli.Store.ID)); err != nil {
+						m.discardDevice(cli)
+						f.mu.Lock()
+						f.state = "error"
+						f.errMsg = err.Error()
+						f.mu.Unlock()
+						return
+					}
+				}
 				key := m.activatePairedClient(cli)
 				f.mu.Lock()
 				f.state = "open"

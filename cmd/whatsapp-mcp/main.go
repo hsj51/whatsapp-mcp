@@ -2,18 +2,25 @@
 //
 //	whatsapp-mcp pair    # interactive QR pairing (local), then exit
 //	whatsapp-mcp         # run the MCP server (MCP_MODE=stdio|http)
+//	whatsapp-mcp invite [note]          # print a new one-time invite code
+//	whatsapp-mcp members                # list invites and members
+//	whatsapp-mcp remove-member <number> # take a member's access away
 package main
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.mau.fi/whatsmeow"
+	waStore "go.mau.fi/whatsmeow/store"
 
 	"github.com/AriOliv/whatsapp-mcp/internal/config"
 	"github.com/AriOliv/whatsapp-mcp/internal/gateway"
@@ -41,6 +48,24 @@ func main() {
 		fatal(err)
 	}
 
+	allowed := wa.ParseAccounts(cfg.AllowedNumbers)
+	admins := wa.ParseAccounts(cfg.AdminNumbers)
+	// Admins are always members, alongside ALLOWED_NUMBERS.
+	static := map[string]bool{}
+	for _, set := range []map[string]bool{allowed, admins} {
+		for n := range set {
+			static[n] = true
+		}
+	}
+	if len(os.Args) > 1 {
+		if done, err := memberCommand(ctx, os.Args[1:], cfg, oauth.NewMembers(db, static), db); done {
+			if err != nil {
+				fatal(err)
+			}
+			return
+		}
+	}
+
 	settings := settingsFor(cfg)
 	var waOpts []wa.Option
 	if settings.strictAccounts {
@@ -49,6 +74,7 @@ func main() {
 	if settings.historyOff {
 		waOpts = append(waOpts, wa.WithHistorySyncDefaultOff())
 	}
+	waOpts = append(waOpts, wa.WithHistoryLimits(cfg.HistoryImportDays, cfg.KeepDays))
 	if settings.safeMedia {
 		fetcher := safehttp.New(safehttp.Options{AllowedHosts: gateway.ParseDomains(cfg.MediaAllowedHosts)})
 		waOpts = append(waOpts, wa.WithMediaFetcher(fetcher.Fetch))
@@ -61,6 +87,27 @@ func main() {
 			return nil
 		}
 		return oauthStore.RevokeSub(ctx, account)
+	}))
+	// WhatsApp refuses clients whose web version is too old (405 "client
+	// outdated"), and the version compiled into whatsmeow ages. Use the current
+	// one; if that lookup fails, keep the built-in version. Only read at
+	// startup, so a restart picks up a newer one.
+	verCtx, verCancel := context.WithTimeout(ctx, 10*time.Second)
+	if v, err := whatsmeow.GetLatestVersion(verCtx, nil); err == nil {
+		waStore.SetWAVersion(*v)
+	} else {
+		fmt.Fprintf(os.Stderr, "could not fetch the current WhatsApp web version, using the built-in one: %v\n", err)
+	}
+	verCancel()
+
+	// The login handlers decide who may pair; they are built after the
+	// manager, hence the late-bound func. Unset means no web login is served.
+	var approvePairing func(flowID, account string) error
+	waOpts = append(waOpts, wa.WithPairApprover(func(flowID, account string) error {
+		if approvePairing == nil {
+			return fmt.Errorf("login is not available")
+		}
+		return approvePairing(flowID, account)
 	}))
 	mgr, err := wa.New(ctx, db, cfg.IsPostgres(), st, cfg.DeviceName, waOpts...)
 	if err != nil {
@@ -126,8 +173,26 @@ func main() {
 		if len(cfg.JWTSecret) < 32 {
 			fatal(fmt.Errorf("MCP_JWT_SECRET (or MCP_JWT_SECRET_FILE) must hold >=32 chars for HTTP mode"))
 		}
+		// Admins get the same tools plus the admin ones, from a second server
+		// chosen per request, so nobody else even sees the admin tools.
+		var adminSrv *mcp.Server
+		var members *oauth.Members
+		if !cfg.OpenSignup {
+			members = oauth.NewMembers(db, static)
+			if err := members.Init(ctx); err != nil {
+				fatal(err)
+			}
+			if len(admins) > 0 {
+				adminSrv = mcpserver.Build(mgr)
+				mcpserver.AddAdminTools(adminSrv, members, admins, cfg.PublicURL+"/mcp")
+			}
+		}
 		if settings.sendLimit {
-			mcpserver.LimitSends(srv, mcpserver.NewSendLimiter(cfg.SendRatePerMinute, cfg.SendRateBurst))
+			limiter := mcpserver.NewSendLimiter(cfg.SendRatePerMinute, cfg.SendRateBurst)
+			mcpserver.LimitSends(srv, limiter)
+			if adminSrv != nil {
+				mcpserver.LimitSends(adminSrv, limiter)
+			}
 		}
 		oauthStore = oauth.NewStore(cfg.JWTSecret, cfg.PublicURL, cfg.PublicURL+"/mcp", db, mgr.HasDevice)
 		if err := oauthStore.Init(ctx); err != nil {
@@ -143,10 +208,12 @@ func main() {
 				fatal(err)
 			}
 		}
-		mcpHandler := newMCPHandler(srv)
+		mcpHandler := newMCPHandler(pickServer(srv, adminSrv, admins))
+		mux, handlers := oauthMux(cfg, oauthStore, mgr, mcpHandler, gwAccounts, members)
+		approvePairing = handlers.ApprovePairing
 		httpSrv := &http.Server{
 			Addr:              ":" + cfg.Port,
-			Handler:           oauthMux(cfg, oauthStore, mgr, mcpHandler, gwAccounts),
+			Handler:           mux,
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() { <-ctx.Done(); _ = httpSrv.Close() }()
@@ -182,7 +249,7 @@ func serveGateway(ctx context.Context, cfg config.Config, st *store.Store, mgr *
 		Pairing:  gateway.NewPairing(st, mgr),
 		Limiter:  mcpserver.NewSendLimiter(cfg.SendRatePerMinute, cfg.SendRateBurst),
 	})
-	mcpHandler := newMCPHandler(srv)
+	mcpHandler := newMCPHandler(func(*http.Request) *mcp.Server { return srv })
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           gateway.NewMux(verifier, mcpHandler),
@@ -194,6 +261,52 @@ func serveGateway(ctx context.Context, cfg config.Config, st *store.Store, mgr *
 		return err
 	}
 	return nil
+}
+
+// memberCommand runs the operator commands that manage who may log in.
+// done is false when args name no such command.
+func memberCommand(ctx context.Context, args []string, cfg config.Config, members *oauth.Members, db *sql.DB) (done bool, err error) {
+	switch args[0] {
+	case "invite", "members", "remove-member":
+	default:
+		return false, nil
+	}
+	if err := members.Init(ctx); err != nil {
+		return true, err
+	}
+	switch args[0] {
+	case "invite":
+		code, err := members.CreateInvite(ctx, strings.Join(args[1:], " "))
+		if err != nil {
+			return true, err
+		}
+		fmt.Println(code)
+		fmt.Fprintf(os.Stderr, "One-time invite for %s/mcp. It admits one WhatsApp number and is shown only now.\n", cfg.PublicURL)
+	case "members":
+		lines, err := members.Report(ctx)
+		if err != nil {
+			return true, err
+		}
+		for _, l := range lines {
+			fmt.Println(l)
+		}
+	case "remove-member":
+		if len(args) < 2 {
+			return true, fmt.Errorf("usage: whatsapp-mcp remove-member <number>")
+		}
+		number := strings.Join(strings.FieldsFunc(args[1], func(r rune) bool { return r < '0' || r > '9' }), "")
+		removed, err := members.RemoveMember(ctx, number)
+		if err != nil {
+			return true, err
+		}
+		if !removed {
+			return true, fmt.Errorf("%s is not an invited member (numbers in ALLOWED_NUMBERS are removed by editing it)", number)
+		}
+		// The refresh-token table only exists once the server has run.
+		_ = oauth.NewStore(cfg.JWTSecret, cfg.PublicURL, cfg.PublicURL+"/mcp", db, nil).RevokeSub(ctx, number)
+		fmt.Printf("removed %s: /mcp refuses it now. Its WhatsApp stays linked to this server until they unlink it on the phone.\n", number)
+	}
+	return true, nil
 }
 
 func fatal(err error) {

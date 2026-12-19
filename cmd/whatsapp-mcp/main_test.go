@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/AriOliv/whatsapp-mcp/internal/config"
+	"github.com/AriOliv/whatsapp-mcp/internal/mcpserver"
 	"github.com/AriOliv/whatsapp-mcp/internal/oauth"
 	"github.com/AriOliv/whatsapp-mcp/internal/store"
 	"github.com/AriOliv/whatsapp-mcp/internal/wa"
@@ -99,7 +100,7 @@ func TestOAuthRouteSurface(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := config.Config{PublicURL: "https://mcp.example.com", JWTSecret: strings.Repeat("k", 32),
 				FormsEnabled: c.forms, GatewayAPIToken: c.apiToken}
-			mux := oauthMux(cfg, oauthStore, mgr, mcpOK, map[string]bool{"5511111111111": true})
+			mux, _ := oauthMux(cfg, oauthStore, mgr, mcpOK, map[string]bool{"5511111111111": true}, nil)
 			rec := httptest.NewRecorder()
 			mux.ServeHTTP(rec, httptest.NewRequest(c.method, c.path, strings.NewReader("{}")))
 			body, _ := io.ReadAll(rec.Body)
@@ -136,7 +137,7 @@ func TestOAuthMuxHonorsTrustProxyHops(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := config.Config{PublicURL: "https://mcp.example.com", JWTSecret: strings.Repeat("k", 32), TrustProxyHops: 1}
-	mux := oauthMux(cfg, oauthStore, mgr, http.NotFoundHandler(), nil)
+	mux, _ := oauthMux(cfg, oauthStore, mgr, http.NotFoundHandler(), nil, nil)
 	register := func(client string) int {
 		req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(`{"redirect_uris":["http://127.0.0.1:33418/cb"]}`))
 		req.RemoteAddr = "127.0.0.1:50000"
@@ -160,7 +161,7 @@ func TestMCPCallSurvivesServerRestart(t *testing.T) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "ping"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
 	})
-	restarted := httptest.NewServer(newMCPHandler(srv))
+	restarted := httptest.NewServer(newMCPHandler(func(*http.Request) *mcp.Server { return srv }))
 	defer restarted.Close()
 
 	req, _ := http.NewRequest(http.MethodPost, restarted.URL,
@@ -177,5 +178,63 @@ func TestMCPCallSurvivesServerRestart(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "pong") {
 		t.Fatalf("call after restart: status %d body %s", resp.StatusCode, body)
+	}
+}
+
+// mcpPost sends one JSON-RPC call to h as the given caller and returns the body.
+func mcpPost(t *testing.T, h http.Handler, sub, body string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(oauth.WithSub(r.Context(), sub)))
+	}))
+	defer srv.Close()
+	req, _ := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Mcp-Protocol-Version", "2025-06-18")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b)
+}
+
+func TestAdminToolsOnlyForAdmins(t *testing.T) {
+	_, db, err := store.Open("file:"+filepath.Join(t.TempDir(), "a.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const admin, member = "918200000000", "15551111111"
+	admins := map[string]bool{admin: true}
+	members := oauth.NewMembers(db, map[string]bool{admin: true, member: true})
+	if err := members.Init(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	plain := mcp.NewServer(&mcp.Implementation{Name: "t", Version: "0"}, nil)
+	adminSrv := mcp.NewServer(&mcp.Implementation{Name: "t", Version: "0"}, nil)
+	mcpserver.AddAdminTools(adminSrv, members, admins, "https://x/mcp")
+	h := newMCPHandler(pickServer(plain, adminSrv, admins))
+
+	list := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`
+	if got := mcpPost(t, h, admin, list); !strings.Contains(got, "whatsapp_admin_create_invite") {
+		t.Fatalf("admin must see the admin tools: %s", got)
+	}
+	if got := mcpPost(t, h, member, list); strings.Contains(got, "whatsapp_admin") {
+		t.Fatalf("a member must not see the admin tools: %s", got)
+	}
+	create := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whatsapp_admin_create_invite","arguments":{"note":"bob"}}}`
+	if got := mcpPost(t, h, admin, create); !strings.Contains(got, "invite_code") {
+		t.Fatalf("admin create invite: %s", got)
+	}
+	// Even reaching the admin server directly, a non-admin is refused.
+	direct := newMCPHandler(func(*http.Request) *mcp.Server { return adminSrv })
+	if got := mcpPost(t, direct, member, create); !strings.Contains(got, "only an admin") {
+		t.Fatalf("non-admin call on the admin server: %s", got)
+	}
+	lines, _ := members.Report(context.Background())
+	if n := strings.Count(strings.Join(lines, "\n"), "invite "); n != 1 {
+		t.Fatalf("want exactly the admin's invite, report: %q", lines)
 	}
 }

@@ -36,6 +36,12 @@ type Config struct {
 	// TrustProxyHops is how many reverse proxies in front of the server append
 	// to X-Forwarded-For. 0 ignores the header.
 	TrustProxyHops int
+	// Members, when set, makes the server invite-only: no pairing starts (no
+	// QR) until the visitor enters a member's number or an unused invite code,
+	// a pairing is kept only for that number or with that invite (which it
+	// uses up), and /mcp refuses non-members on every call.
+	// Nil lets anyone pair (OPEN_SIGNUP).
+	Members *Members
 }
 
 const (
@@ -44,6 +50,9 @@ const (
 	defaultFlowTTL       = 5 * time.Minute
 	maxRegisterBody      = 64 << 10
 	maxClientNameLen     = 100
+	// maxInviteAttempts wrong codes end a flow, so guessing needs a new
+	// /authorize (rate limited) every few tries.
+	maxInviteAttempts = 5
 )
 
 // Handlers serves the OAuth 2.1 authorization-server endpoints, the WhatsApp
@@ -66,8 +75,12 @@ type Handlers struct {
 // flowSlot is one live pairing flow, held against the global and per-IP caps
 // until it pairs, fails or its TTL ends.
 type flowSlot struct {
-	ip    string
-	timer *time.Timer
+	ip       string
+	timer    *time.Timer
+	started    bool   // pairing (WhatsApp socket + QR) has begun
+	attempts   int    // wrong invite codes entered
+	inviteHash string // the valid invite this flow may use up, if any
+	number     string // the member number entered; the scan must link this one
 }
 
 func NewHandlers(store *Store, mgr Pairer, publicURL string, cfg Config) *Handlers {
@@ -167,6 +180,7 @@ func (h *Handlers) Register(mux *http.ServeMux, mcpHandler http.Handler) {
 	mux.HandleFunc("/login/qr", h.pageLimited(h.loginQR))
 	mux.HandleFunc("/login/pairing", h.loginPairing)
 	mux.HandleFunc("/login/status", h.pageLimited(h.loginStatus))
+	mux.HandleFunc("POST /login/unlock", h.loginUnlock)
 	mux.Handle("/mcp", h.BearerGuard(mcpHandler))
 }
 
@@ -237,12 +251,153 @@ func (h *Handlers) authorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 		return
 	}
-	if _, err := h.mgr.StartFlow(flowID); err != nil {
-		h.endFlow(flowID)
-		http.Error(w, "could not start pairing", http.StatusInternalServerError)
-		return
+	// Invite-only servers wait for a code or a member (see loginUnlock).
+	if h.cfg.Members == nil {
+		if err := h.startPairing(flowID); err != nil {
+			http.Error(w, "could not start pairing", http.StatusInternalServerError)
+			return
+		}
 	}
 	http.Redirect(w, r, "/login?authFlow="+url.QueryEscape(flowID), http.StatusFound)
+}
+
+// startPairing starts the WhatsApp side of a reserved flow once. A second call
+// (double submit) is a no-op, so a flow never holds two pairing clients.
+func (h *Handlers) startPairing(flowID string) error {
+	h.flowMu.Lock()
+	slot := h.flows[flowID]
+	if slot == nil {
+		h.flowMu.Unlock()
+		return errors.New("pairing flow expired")
+	}
+	if slot.started {
+		h.flowMu.Unlock()
+		return nil
+	}
+	slot.started = true
+	h.flowMu.Unlock()
+	if _, err := h.mgr.StartFlow(flowID); err != nil {
+		h.endFlow(flowID)
+		return err
+	}
+	return nil
+}
+
+// flowStarted reports whether flowID is live and its pairing has begun.
+func (h *Handlers) flowStarted(flowID string) (live, started bool) {
+	h.flowMu.Lock()
+	defer h.flowMu.Unlock()
+	slot := h.flows[flowID]
+	return slot != nil, slot != nil && slot.started
+}
+
+// ApprovePairing runs once WhatsApp has linked a number, before the account
+// is activated: members are let in, a flow holding an unused invite uses it
+// up and makes the number a member, anyone else is refused (and unlinked).
+func (h *Handlers) ApprovePairing(flowID, account string) error {
+	if h.cfg.Members == nil {
+		return nil
+	}
+	h.flowMu.Lock()
+	slot := h.flows[flowID]
+	invite, number := "", ""
+	if slot != nil {
+		invite, number = slot.inviteHash, slot.number
+	}
+	h.flowMu.Unlock()
+	if slot == nil {
+		return errors.New("this login expired")
+	}
+	if number != "" && account != number {
+		return errors.New("you scanned with a different WhatsApp number than the one you entered")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if h.cfg.Members.IsMember(ctx, account) {
+		return nil
+	}
+	if invite == "" {
+		return errors.New("this WhatsApp number has no access here yet. Ask for an invite code")
+	}
+	if err := h.cfg.Members.Join(ctx, invite, account); err != nil {
+		if errors.Is(err, ErrInviteUsed) {
+			return err
+		}
+		return errors.New("could not save your membership, try again")
+	}
+	return nil
+}
+
+// numberLike returns the digits of v when v reads as a phone number (no
+// letters), "" otherwise. Invite codes always contain letters.
+func numberLike(v string) string {
+	if strings.IndexFunc(v, func(r rune) bool { return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') }) >= 0 {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		return -1
+	}, v)
+}
+
+// loginUnlock takes what the visitor typed: a member's mobile number or an
+// unused invite code. Either starts the pairing; a number binds the flow to
+// it (checked in ApprovePairing), a code is used up when the scan succeeds.
+// Wrong entries count towards maxInviteAttempts, which ends the flow.
+func (h *Handlers) loginUnlock(w http.ResponseWriter, r *http.Request) {
+	if !h.startLimit.allow(clientIP(r, h.cfg.TrustProxyHops)) {
+		tooMany(w)
+		return
+	}
+	flowID := r.URL.Query().Get("authFlow")
+	var body struct {
+		Value string `json:"value"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&body)
+	h.flowMu.Lock()
+	slot := h.flows[flowID]
+	h.flowMu.Unlock()
+	if slot == nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "This login expired. Start again from your app."})
+		return
+	}
+	if h.cfg.Members != nil {
+		value := strings.TrimSpace(body.Value)
+		var number, hash, refusal string
+		if number = numberLike(value); number != "" {
+			if !h.cfg.Members.IsMember(r.Context(), number) {
+				refusal = "This number has no access yet. Enter the invite code you were given."
+			}
+		} else if h2, ok := h.cfg.Members.UsableInvite(r.Context(), value); ok {
+			hash = h2
+		} else {
+			refusal = "This invite code is invalid or has already been used."
+		}
+		h.flowMu.Lock()
+		if refusal == "" {
+			slot.number, slot.inviteHash = number, hash
+		} else {
+			slot.attempts++
+		}
+		tooManyTries := slot.attempts >= maxInviteAttempts
+		h.flowMu.Unlock()
+		if tooManyTries {
+			h.endFlow(flowID)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Too many wrong tries. Start again from your app."})
+			return
+		}
+		if refusal != "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": refusal})
+			return
+		}
+	}
+	if err := h.startPairing(flowID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Could not start WhatsApp pairing. Try again."})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (h *Handlers) token(w http.ResponseWriter, r *http.Request) {
@@ -327,8 +482,9 @@ func (h *Handlers) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "pairing flow expired — restart the connection", http.StatusBadRequest)
 		return
 	}
+	_, started := h.flowStarted(flowID)
 	w.Header().Set("content-type", "text/html; charset=utf-8")
-	_ = h.tmpl.Execute(w, map[string]string{"FlowID": flowID})
+	_ = h.tmpl.Execute(w, map[string]any{"FlowID": flowID, "Locked": !started})
 }
 
 func (h *Handlers) loginQR(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +527,10 @@ func (h *Handlers) loginPairing(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handlers) loginStatus(w http.ResponseWriter, r *http.Request) {
 	flowID := r.URL.Query().Get("authFlow")
+	if live, started := h.flowStarted(flowID); live && !started {
+		writeJSON(w, http.StatusOK, map[string]any{"state": "locked"})
+		return
+	}
 	p, okP := h.store.Pending(flowID)
 	f, okF := h.mgr.Flow(flowID)
 	if !okP || !okF {
@@ -404,7 +564,7 @@ func (h *Handlers) BearerGuard(next http.Handler) http.Handler {
 			return
 		}
 		sub, err := h.store.Verify(tok)
-		if err != nil {
+		if err != nil || (h.cfg.Members != nil && !h.cfg.Members.IsMember(r.Context(), sub)) {
 			h.challenge(w)
 			return
 		}
@@ -463,9 +623,9 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 const loginHTML = `<!doctype html>
-<html lang="pt-br"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Conectar WhatsApp</title>
+<title>Connect WhatsApp</title>
 <style>
  body{font-family:system-ui,sans-serif;background:#0b141a;color:#e9edef;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}
  .card{background:#111b21;padding:28px;border-radius:14px;max-width:360px;width:100%;text-align:center;box-shadow:0 8px 30px rgba(0,0,0,.4)}
@@ -473,43 +633,69 @@ const loginHTML = `<!doctype html>
  img{width:256px;height:256px;background:#fff;border-radius:8px;margin:12px auto;display:block}
  .status{margin-top:12px;font-size:13px}.ok{color:#00a884}.err{color:#f15c6d}
  details{margin-top:14px;text-align:left}summary{cursor:pointer;color:#00a884;font-size:13px}
- input,button{font-size:14px;padding:8px;border-radius:6px;border:1px solid #2a3942;background:#202c33;color:#e9edef;margin-top:6px}
+ label{display:block;text-align:left;font-size:13px;color:#8696a0;margin-top:12px}
+ input,button{font-size:14px;padding:8px;border-radius:6px;border:1px solid #2a3942;background:#202c33;color:#e9edef;margin-top:6px;box-sizing:border-box}
  button{background:#00a884;color:#111b21;border:0;cursor:pointer;width:100%}
  .code{font-size:22px;letter-spacing:3px;font-weight:700;color:#00a884;margin-top:8px}
+ [hidden]{display:none!important}
 </style></head><body>
 <div class="card">
- <h1>Conectar WhatsApp</h1>
- <p>Abra o WhatsApp → <b>Aparelhos conectados</b> → <b>Conectar um aparelho</b> e escaneie o QR.</p>
- <img id="qr" alt="QR">
- <div class="status" id="status">Gerando QR…</div>
- <details><summary>Conectar com número de telefone</summary>
-  <input id="num" placeholder="55DDDNÚMERO (só dígitos)" style="width:100%">
-  <button onclick="reqCode()">Gerar código</button>
-  <div class="code" id="paircode"></div>
- </details>
+ <h1>Connect WhatsApp</h1>
+ <form id="gate" {{if not .Locked}}hidden{{end}} onsubmit="unlock(event)">
+  <p>This server is invite-only.</p>
+  <label for="invite">Mobile number or invite code</label>
+  <input id="invite" autocomplete="off" required placeholder="919876543210 or invite code" style="width:100%">
+  <p>Already a member? Enter your WhatsApp number with country code. New here? Enter your invite code.</p>
+  <button type="submit">Continue</button>
+  <div class="status err" id="gateerr" role="alert"></div>
+ </form>
+ <div id="pair" {{if .Locked}}hidden{{end}}>
+  <p>On your phone open WhatsApp → <b>Linked devices</b> → <b>Link a device</b> and scan this code.</p>
+  <img id="qr" alt="WhatsApp pairing QR code">
+  <div class="status" id="status" role="status">Generating QR code…</div>
+  <details><summary>Link with phone number instead</summary>
+   <label for="num">Phone number with country code, digits only</label>
+   <input id="num" inputmode="numeric" placeholder="919876543210" style="width:100%">
+   <button type="button" onclick="reqCode()">Get code</button>
+   <div class="code" id="paircode"></div>
+  </details>
+ </div>
 </div>
 <script>
  const flow = {{.FlowID}};
+ const q = 'authFlow='+encodeURIComponent(flow);
+ let started = false;
+ async function unlock(e){
+  e.preventDefault();
+  const err=document.getElementById('gateerr'); err.textContent='';
+  try{const r=await fetch('/login/unlock?'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({value:document.getElementById('invite').value})});
+   const d=await r.json();
+   if(r.ok&&d.ok){document.getElementById('gate').hidden=true;document.getElementById('pair').hidden=false;start();return;}
+   err.textContent=d.error||'Something went wrong.';
+  }catch(x){err.textContent='Network error, try again.';}
+ }
  async function refreshQR(){
-  try{const r=await fetch('/login/qr?authFlow='+encodeURIComponent(flow));const d=await r.json();
+  try{const r=await fetch('/login/qr?'+q);const d=await r.json();
    if(d.base64){document.getElementById('qr').src=d.base64;}
    if(d.pairingCode){document.getElementById('paircode').textContent=d.pairingCode;}
   }catch(e){}
  }
  async function reqCode(){
   const num=document.getElementById('num').value;
-  const r=await fetch('/login/pairing?authFlow='+encodeURIComponent(flow),{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({number:num})});
+  const r=await fetch('/login/pairing?'+q,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({number:num})});
   const d=await r.json();
   document.getElementById('paircode').textContent=d.pairingCode||d.error||'';
  }
  async function poll(){
-  try{const r=await fetch('/login/status?authFlow='+encodeURIComponent(flow));const d=await r.json();
+  try{const r=await fetch('/login/status?'+q);const d=await r.json();
    const s=document.getElementById('status');
-   if(d.state==='open'&&d.redirect){s.className='status ok';s.textContent='Conectado! Redirecionando…';location.href=d.redirect;return;}
-   if(d.state==='timeout'||d.state==='expired'||d.state==='error'){s.className='status err';s.textContent='Expirou/erro — recarregue para tentar de novo.';return;}
-   s.textContent='Aguardando você escanear…';
+   if(d.state==='open'&&d.redirect){s.className='status ok';s.textContent='Connected! Returning to your app…';location.href=d.redirect;return;}
+   if(d.state==='error'){s.className='status err';s.textContent=(d.error||'Pairing failed')+'. Start again from your app.';return;}
+   if(d.state==='timeout'||d.state==='expired'){s.className='status err';s.textContent='This login expired. Start again from your app.';return;}
+   s.textContent='Waiting for you to scan…';
   }catch(e){}
   setTimeout(poll,2500);
  }
- refreshQR();setInterval(refreshQR,2500);poll();
+ function start(){if(started)return;started=true;refreshQR();setInterval(refreshQR,2500);poll();}
+ if(document.getElementById('gate').hidden){start();}
 </script></body></html>`

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -113,8 +114,9 @@ type Store struct {
 	// maxClients caps registered clients; the oldest is evicted past it.
 	// Clients are only needed until their first code exchange, and a
 	// client that lost its registration simply registers again.
-	maxClients  int
-	clientOrder []string
+	maxClients   int
+	clientOrder  []string
+	lastClientTS int64
 }
 
 const defaultMaxClients = 500
@@ -183,6 +185,14 @@ func (s *Store) Init(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_oauth_refresh_family ON oauth_refresh_tokens(family_id)`); err != nil {
 		return err
 	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS oauth_clients (
+		id            TEXT PRIMARY KEY,
+		redirect_uris TEXT,
+		name          TEXT,
+		created_at    BIGINT
+	)`); err != nil {
+		return err
+	}
 	_, _ = s.Purge(ctx)
 	go func() {
 		t := time.NewTicker(purgeInterval)
@@ -225,7 +235,10 @@ func isDuplicateColumnErr(err error) bool {
 	return strings.Contains(msg, "duplicate column") || strings.Contains(msg, "already exists")
 }
 
-// RegisterClient implements RFC 7591 dynamic client registration.
+// RegisterClient implements RFC 7591 dynamic client registration. Clients
+// are also written to the database: MCP clients keep their client_id and do
+// not register again, so a registration lost on restart would break their
+// login with "unknown client_id".
 func (s *Store) RegisterClient(redirectURIs []string, name string) *Client {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -236,14 +249,48 @@ func (s *Store) RegisterClient(redirectURIs []string, name string) *Client {
 	c := &Client{ID: "wa_" + randHex(12), RedirectURIs: redirectURIs, Name: name}
 	s.clients[c.ID] = c
 	s.clientOrder = append(s.clientOrder, c.ID)
+	if s.db != nil {
+		// Strictly increasing, so the newest clients survive the prune.
+		ts := s.now().UnixNano()
+		if ts <= s.lastClientTS {
+			ts = s.lastClientTS + 1
+		}
+		s.lastClientTS = ts
+		uris, _ := json.Marshal(redirectURIs)
+		ctx := context.Background()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO oauth_clients (id, redirect_uris, name, created_at) VALUES ($1,$2,$3,$4)`,
+			c.ID, string(uris), name, ts); err != nil {
+			fmt.Fprintf(os.Stderr, "oauth: saving client %s failed, it will be lost on restart: %v\n", c.ID, err)
+		} else if _, err := s.db.ExecContext(ctx, `DELETE FROM oauth_clients WHERE id NOT IN
+			(SELECT id FROM oauth_clients ORDER BY created_at DESC LIMIT $1)`, s.maxClients); err != nil {
+			fmt.Fprintf(os.Stderr, "oauth: pruning clients failed: %v\n", err)
+		}
+	}
 	return c
 }
 
+// Client returns a registered client, from memory or, after a restart, from
+// the database.
 func (s *Store) Client(id string) (*Client, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c, ok := s.clients[id]
-	return c, ok
+	if c, ok := s.clients[id]; ok {
+		return c, true
+	}
+	if s.db == nil || id == "" {
+		return nil, false
+	}
+	var uris, name string
+	if err := s.db.QueryRowContext(context.Background(),
+		`SELECT redirect_uris, COALESCE(name,'') FROM oauth_clients WHERE id=$1`, id).Scan(&uris, &name); err != nil {
+		return nil, false
+	}
+	c := &Client{ID: id, Name: name}
+	if err := json.Unmarshal([]byte(uris), &c.RedirectURIs); err != nil {
+		return nil, false
+	}
+	s.clients[id] = c
+	return c, true
 }
 
 func (s *Store) NewPending(p *Pending) string {

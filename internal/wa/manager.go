@@ -48,6 +48,9 @@ type Manager struct {
 	historyDefaultOff bool
 	fetchURL          func(ctx context.Context, url string) ([]byte, error)
 	purgeHook         func(ctx context.Context, account string) error
+	pairApprover      func(flowID, account string) error
+	historyImportDays int
+	historyKeepDays   int
 
 	// Connection churn counters, exposed by /healthz. The socket drops and
 	// re-authenticates on its own many times a day; without a count there is no
@@ -108,6 +111,10 @@ func New(ctx context.Context, db *sql.DB, isPG bool, st *appstore.Store, deviceN
 	if !historyOff && store.DeviceProps.HistorySyncConfig != nil {
 		store.DeviceProps.HistorySyncConfig.OnDemandReady = proto.Bool(true)
 		store.DeviceProps.HistorySyncConfig.CompleteOnDemandReady = proto.Bool(true)
+		if d := o.historyImportDays; d > 0 {
+			store.DeviceProps.HistorySyncConfig.FullSyncDaysLimit = proto.Uint32(uint32(d))
+			store.DeviceProps.HistorySyncConfig.RecentSyncDaysLimit = proto.Uint32(uint32(d))
+		}
 	}
 
 	dialect := "sqlite3" // dbutil dialect for a modernc "sqlite" *sql.DB
@@ -133,6 +140,9 @@ func New(ctx context.Context, db *sql.DB, isPG bool, st *appstore.Store, deviceN
 		strict:              o.strict,
 		fetchURL:            o.fetchURL,
 		purgeHook:           o.purgeHook,
+		pairApprover:        o.pairApprover,
+		historyImportDays:   o.historyImportDays,
+		historyKeepDays:     o.historyKeepDays,
 		purged:              map[string]bool{},
 		outboxKick:          make(chan struct{}, 1),
 		pictures:            newPictureCache(),
@@ -140,6 +150,9 @@ func New(ctx context.Context, db *sql.DB, isPG bool, st *appstore.Store, deviceN
 		newsletterNameCache: newNamesCache(groupNameTTL, logSlowRefresh(logger, "newsletters")),
 	}
 	m.startIngest(ctx)
+	if m.historyKeepDays > 0 && st != nil {
+		go m.runRetention(ctx)
+	}
 	if !m.historySyncOff {
 		m.startHistorySync(ctx)
 	}

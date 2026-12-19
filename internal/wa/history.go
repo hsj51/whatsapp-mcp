@@ -98,6 +98,13 @@ func (m *Manager) processHistorySync(job historyJob) {
 		}
 	}
 
+	// The import window; on-demand requests are the user asking for older
+	// messages, so they are kept (until retention removes them).
+	var cutoff int64
+	if m.historyImportDays > 0 && job.data.GetSyncType() != waHistorySync.HistorySync_ON_DEMAND {
+		cutoff = time.Now().AddDate(0, 0, -m.historyImportDays).UnixMilli()
+	}
+
 	batch := make([]appstore.Message, 0, historyBatchSize)
 	flush := func() {
 		if len(batch) == 0 {
@@ -141,7 +148,7 @@ func (m *Manager) processHistorySync(job historyJob) {
 
 		for _, hm := range items {
 			msg, ok := extractHistoryMessage(job.cli, chatJID, chatName, hm.GetMessage())
-			if !ok {
+			if !ok || msg.TS < cutoff {
 				continue
 			}
 			batch = append(batch, msg)
@@ -287,6 +294,36 @@ func (m *Manager) RequestHistorySync(ctx context.Context, account, chatJID strin
 	m.log.Infof("history-sync on-demand requested account=%s count=%d oldest_ts=%d req_id=%s",
 		maskPhone(acctKey), count, oldest.TS, resp.ID)
 	return count, nil
+}
+
+// runRetention deletes stored messages older than historyKeepDays, now and
+// then every hour, until ctx ends.
+func (m *Manager) runRetention(ctx context.Context) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		m.retentionPass(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// retentionGrace is how long a message stays after it was stored even when
+// it is older than historyKeepDays, so old messages pulled on demand can be read.
+const retentionGrace = 24 * time.Hour
+
+// retentionPass deletes the messages older than historyKeepDays once.
+func (m *Manager) retentionPass(ctx context.Context) {
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -m.historyKeepDays).UnixMilli()
+	if n, err := m.store.DeleteMessagesBefore(ctx, cutoff, now.Add(-retentionGrace).UnixMilli()); err != nil {
+		m.log.Errorf("deleting messages older than %d days failed: %v", m.historyKeepDays, err)
+	} else if n > 0 {
+		m.log.Infof("deleted %d messages older than %d days", n, m.historyKeepDays)
+	}
 }
 
 func maskPhone(s string) string {

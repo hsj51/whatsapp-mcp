@@ -296,3 +296,67 @@ func TestHistorySyncKillSwitchAndPerChatCap(t *testing.T) {
 		t.Fatalf("oldest after cap = %+v (err=%v), want m_0021", oldest, err)
 	}
 }
+
+func TestHistoryImportWindowAndRetention(t *testing.T) {
+	ctx := context.Background()
+	st, _, err := appstore.Open(filepath.Join(t.TempDir(), "w.db")+"?_pragma=foreign_keys(1)", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const acct, chat = "5511111111111", "5511988887777@s.whatsapp.net"
+	daysAgo := func(d int) uint64 { return uint64(time.Now().AddDate(0, 0, -d).Unix()) }
+	msg := func(id string, ts uint64) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{RemoteJID: proto.String(chat), FromMe: proto.Bool(false), ID: proto.String(id)},
+			MessageTimestamp: proto.Uint64(ts),
+			Message:          &waE2E.Message{Conversation: proto.String(id)},
+		}}
+	}
+	m := &Manager{store: st, log: waLog.Noop, historyImportDays: 30, historyKeepDays: 90}
+	ids := func() map[string]bool {
+		stored, err := st.ListMessages(ctx, acct, chat, 500)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, s := range stored {
+			out[s.ID] = true
+		}
+		return out
+	}
+
+	// The initial import keeps only the last 30 days.
+	m.processHistorySync(historyJob{account: acct, data: &waHistorySync.HistorySync{
+		SyncType:      waHistorySync.HistorySync_INITIAL_BOOTSTRAP.Enum(),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(chat), Messages: []*waHistorySync.HistorySyncMsg{msg("recent", daysAgo(5)), msg("old", daysAgo(45))}}},
+	}})
+	if got := ids(); !got["recent"] || got["old"] {
+		t.Fatalf("after import = %v, want only the message within 30 days", got)
+	}
+
+	// Messages the user asks for on demand are kept, whatever their age.
+	m.processHistorySync(historyJob{account: acct, data: &waHistorySync.HistorySync{
+		SyncType:      waHistorySync.HistorySync_ON_DEMAND.Enum(),
+		Conversations: []*waHistorySync.Conversation{{ID: proto.String(chat), Messages: []*waHistorySync.HistorySyncMsg{msg("asked60", daysAgo(60)), msg("asked200", daysAgo(200))}}},
+	}})
+	if got := ids(); !got["asked60"] || !got["asked200"] {
+		t.Fatalf("on-demand = %v, want both kept", got)
+	}
+
+	// Retention keeps a just-pulled old message for a day...
+	m.retentionPass(ctx)
+	if got := ids(); !got["recent"] || !got["asked60"] || !got["asked200"] {
+		t.Fatalf("right after pulling = %v, want all kept for the grace day", got)
+	}
+	// ...and removes what is older than 90 days once the day has passed.
+	cutoff := time.Now().AddDate(0, 0, -90).UnixMilli()
+	if _, err := st.DeleteMessagesBefore(ctx, cutoff, time.Now().Add(retentionGrace+time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(); !got["recent"] || !got["asked60"] || got["asked200"] {
+		t.Fatalf("a day later = %v, want the 200-day-old message gone", got)
+	}
+}

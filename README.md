@@ -138,6 +138,36 @@ With `MCP_MODE=http` and the default `MCP_AUTH_MODE=oauth`, the server is its ow
 | `GATEWAY_API_TOKEN` | none | Mounts `/api/*` only when set |
 | `MEDIA_URL_ALLOWED_HOSTS`, `SEND_RATE_PER_MINUTE`, `SEND_RATE_BURST`, `WA_HISTORY_SYNC` | see gateway mode | Same meaning as in gateway mode. Media by URL goes through the SSRF-safe fetcher and history sync is off by default in every HTTP mode |
 
+**Who may log in.** OAuth mode is invite-only. Members are the numbers in `ALLOWED_NUMBERS` / `ADMIN_NUMBERS` plus every number that joined with a one-time invite code. The login page has one box, "Mobile number or invite code", and no WhatsApp pairing starts (no QR is shown) until it is filled in:
+
+- **A member's number** (with country code). The QR is shown, and the scan must link that same number: scanning with any other phone unlinks it before it is activated. A number that is not a member is refused without a QR.
+- **An invite code.** Enter an unused code, then scan. When WhatsApp confirms the link, the code is used up and the number becomes a member in one transaction, so a code admits exactly one number. If two people enter the same unused code, the first to finish pairing joins and the second is unlinked.
+
+Five wrong entries end that login.
+
+`/mcp` checks membership on every call, so a removed member is refused at once. Manage access with the binary, which reads the same `DATABASE_URL` as the server (in Docker: `docker compose exec whatsapp-mcp /whatsapp-mcp <command>`):
+
+| Command | Does |
+| --- | --- |
+| `whatsapp-mcp invite [note]` | Prints a new one-time invite code. Only its hash is stored, so it is shown only once |
+| `whatsapp-mcp members` | Lists invites (unused, or which number used them) and members |
+| `whatsapp-mcp remove-member <number>` | Takes an invited member's access away and revokes their refresh tokens. Their WhatsApp stays linked until they unlink it on the phone |
+
+| Variable | Meaning |
+| --- | --- |
+| `ALLOWED_NUMBERS` | Comma-separated WhatsApp numbers (digits with country code) that are always members |
+| `ADMIN_NUMBERS` | Members who also get three admin tools, which no one else sees or may call: `whatsapp_admin_create_invite`, `whatsapp_admin_list_members`, `whatsapp_admin_remove_member` |
+| `OPEN_SIGNUP` | `true` turns the gate off: anyone who reaches the URL can pair a number |
+
+**History limits** (with `WA_HISTORY_SYNC=on`, which HTTP modes leave off by default):
+
+| Variable | Meaning |
+| --- | --- |
+| `WA_HISTORY_DAYS` | How many days of past messages to import when a phone links. Asked of WhatsApp at pairing time (so it applies to links made after it is set) and enforced when storing. `whatsapp_sync_chat_history` requests are exempt |
+| `WA_KEEP_DAYS` | Deletes stored messages older than this, hourly. Messages are kept at least a day after they were stored, so old ones pulled with `whatsapp_sync_chat_history` can be read first. Unset keeps everything |
+
+The server also fetches the current WhatsApp Web version at startup, since WhatsApp refuses clients whose built-in version has aged ("Client outdated (405)").
+
 `/register`, `/authorize` and `/login*` are rate limited per client address, registered clients are capped, and pairing flows are capped globally and per address and torn down after five minutes. `/healthz` reports counts only. Logging an account out, from the tool or from the phone, deletes what the server stored for it and revokes its refresh tokens
 
 ## Gateway auth mode (Go server)

@@ -66,11 +66,12 @@ func healthHandler(src healthSource) http.HandlerFunc {
 
 // oauthMux is the HTTP surface of OAuth mode: the authorization server, the
 // pairing login, /mcp behind the bearer guard, /healthz, and /f/* and /api/*
-// only when explicitly enabled.
-func oauthMux(cfg config.Config, st *oauth.Store, mgr *wa.Manager, mcpHandler http.Handler, gwAccounts map[string]bool) *http.ServeMux {
+// only when explicitly enabled. members nil lets anyone pair.
+func oauthMux(cfg config.Config, st *oauth.Store, mgr *wa.Manager, mcpHandler http.Handler, gwAccounts map[string]bool, members *oauth.Members) (*http.ServeMux, *oauth.Handlers) {
 	mux := http.NewServeMux()
-	oauth.NewHandlers(st, mgr, cfg.PublicURL, oauth.Config{AllowedRedirectHosts: cfg.OAuthRedirectHosts, TrustProxyHops: cfg.TrustProxyHops}).
-		Register(mux, mcpHandler)
+	h := oauth.NewHandlers(st, mgr, cfg.PublicURL, oauth.Config{AllowedRedirectHosts: cfg.OAuthRedirectHosts,
+		TrustProxyHops: cfg.TrustProxyHops, Members: members})
+	h.Register(mux, mcpHandler)
 	if cfg.FormsEnabled {
 		formweb.New(mgr, []byte(cfg.JWTSecret)).Register(mux)
 	}
@@ -78,14 +79,24 @@ func oauthMux(cfg config.Config, st *oauth.Store, mgr *wa.Manager, mcpHandler ht
 		api.Register(mux)
 	}
 	mux.Handle("GET /healthz", healthHandler(mgr))
-	return mux
+	return mux, h
+}
+
+// pickServer serves adminSrv to admins and srv to everyone else, so only
+// admins see the admin tools. adminSrv nil serves srv to all.
+func pickServer(srv, adminSrv *mcp.Server, admins map[string]bool) func(*http.Request) *mcp.Server {
+	return func(r *http.Request) *mcp.Server {
+		if adminSrv != nil && admins[oauth.SubFromContext(r.Context())] {
+			return adminSrv
+		}
+		return srv
+	}
 }
 
 // newMCPHandler serves MCP without sessions. Every tool reads its caller from
 // the request, and the server never calls back to the client, so nothing needs
 // to outlive a request; a session held in memory would only make each client
 // lose its connection whenever the pod restarts.
-func newMCPHandler(srv *mcp.Server) http.Handler {
-	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv },
-		&mcp.StreamableHTTPOptions{Stateless: true})
+func newMCPHandler(serverFor func(*http.Request) *mcp.Server) http.Handler {
+	return mcp.NewStreamableHTTPHandler(serverFor, &mcp.StreamableHTTPOptions{Stateless: true})
 }

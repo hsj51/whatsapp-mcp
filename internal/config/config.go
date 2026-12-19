@@ -63,6 +63,20 @@ type Config struct {
 	// TrustProxyHops is how many trusted reverse proxies append to
 	// X-Forwarded-For; 0 keys rate limits on the TCP peer.
 	TrustProxyHops int
+
+	// Who may log in (OAuth mode). The server is invite-only: numbers in
+	// AllowedNumbers plus numbers that joined with a one-time invite code
+	// (`whatsapp-mcp invite`). OpenSignup lets anyone pair instead.
+	AllowedNumbers string
+	OpenSignup     bool
+	// AdminNumbers are members who also get the admin tools (invites,
+	// members list, removal).
+	AdminNumbers string
+
+	// HistoryImportDays caps how far back a newly linked phone's history is
+	// imported; KeepDays deletes stored messages older than that. 0 = no limit.
+	HistoryImportDays int
+	KeepDays          int
 }
 
 const defaultDBURL = "file:whatsapp.db?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
@@ -155,6 +169,11 @@ func Load() (Config, error) {
 		FormsEnabled:        strings.EqualFold(strings.TrimSpace(os.Getenv("FORMS_ENABLED")), "true"),
 		OAuthRedirectHosts:  redirectHosts,
 		TrustProxyHops:      envInt("TRUST_PROXY_HOPS", 0),
+		AllowedNumbers:      os.Getenv("ALLOWED_NUMBERS"),
+		AdminNumbers:        os.Getenv("ADMIN_NUMBERS"),
+		HistoryImportDays:   envInt("WA_HISTORY_DAYS", 0),
+		KeepDays:            envInt("WA_KEEP_DAYS", 0),
+		OpenSignup:          strings.EqualFold(strings.TrimSpace(os.Getenv("OPEN_SIGNUP")), "true"),
 	}, nil
 }
 
