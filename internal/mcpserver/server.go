@@ -33,9 +33,9 @@ func Build(mgr *wa.Manager) *mcp.Server {
 	registerApp(s)
 
 	// --- messaging ---
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_text", Description: "Send a WhatsApp text message."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_text", Description: "Send a WhatsApp text message, optionally as a reply (reply_to)."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendTextArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendTextMentioning(ctx, acct(ctx), in.Number, in.Text, in.Mentions, in.MentionAll)
+			id, err := mgr.SendTextWith(ctx, acct(ctx), in.Number, in.Text, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -44,9 +44,9 @@ func Build(mgr *wa.Manager) *mcp.Server {
 			return done(v, nil)
 		})
 
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_media", Description: "Send an image/video/document (URL or base64)."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_media", Description: "Send an image/video/document, optionally as a reply (reply_to). For a file on this computer, use whatsapp_create_upload when available and pass the media id it returns."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendMediaArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendMedia(ctx, acct(ctx), in.Number, in.Mediatype, in.Media, in.Caption, in.Mimetype, in.FileName)
+			id, err := mgr.SendMediaWith(ctx, acct(ctx), in.Number, in.Mediatype, in.Media, in.Caption, in.Mimetype, in.FileName, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -581,10 +581,20 @@ func acct(ctx context.Context) string { return oauth.SubFromContext(ctx) }
 type emptyArgs struct{}
 
 type sendTextArgs struct {
-	Number     string   `json:"number" jsonschema:"WhatsApp number or JID"`
-	Text       string   `json:"text" jsonschema:"Message text"`
+	Number string `json:"number" jsonschema:"WhatsApp number or JID"`
+	Text   string `json:"text" jsonschema:"Message text"`
+	extraArgs
+}
+
+// extraArgs are the options text and media sends share.
+type extraArgs struct {
 	Mentions   []string `json:"mentions,omitempty" jsonschema:"Numbers or JIDs to mention; they get notified. Write @<number> in the text to show the tag"`
 	MentionAll bool     `json:"mention_all,omitempty" jsonschema:"In a group, mention and notify every member"`
+	ReplyTo    string   `json:"reply_to,omitempty" jsonschema:"Id of a message in this chat to reply to (from whatsapp_find_messages)"`
+}
+
+func (a extraArgs) options() wa.SendOptions {
+	return wa.SendOptions{Mentions: a.Mentions, MentionAll: a.MentionAll, ReplyTo: a.ReplyTo}
 }
 
 type sendCarouselArgs struct {
@@ -656,10 +666,11 @@ type sendListArgs struct {
 type sendMediaArgs struct {
 	Number    string `json:"number"`
 	Mediatype string `json:"mediatype" jsonschema:"image|video|document"`
-	Media     string `json:"media" jsonschema:"URL or base64"`
+	Media     string `json:"media" jsonschema:"https URL, base64, or a media id (upload:...) from whatsapp_create_upload"`
 	Caption   string `json:"caption,omitempty"`
 	Mimetype  string `json:"mimetype,omitempty"`
 	FileName  string `json:"fileName,omitempty"`
+	extraArgs
 }
 
 type sendAudioArgs struct {

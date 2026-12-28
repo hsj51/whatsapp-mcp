@@ -86,6 +86,8 @@ type Manager struct {
 	publicURL string        // base of web-form links; "" = forms disabled (see forms.go)
 	pictures  *pictureCache // profile-picture URLs for list rows (see pictures.go)
 
+	uploads *uploads // files waiting to be sent (see uploads.go)
+
 	groupNameCache      *namesCache // account -> joined-group subjects
 	newsletterNameCache *namesCache // account -> subscribed-newsletter names
 }
@@ -146,6 +148,7 @@ func New(ctx context.Context, db *sql.DB, isPG bool, st *appstore.Store, deviceN
 		purged:              map[string]bool{},
 		outboxKick:          make(chan struct{}, 1),
 		pictures:            newPictureCache(),
+		uploads:             newUploads(),
 		groupNameCache:      newNamesCache(groupNameTTL, logSlowRefresh(logger, "joined groups")),
 		newsletterNameCache: newNamesCache(groupNameTTL, logSlowRefresh(logger, "newsletters")),
 	}
@@ -751,12 +754,11 @@ func resolveJID(s string) (types.JID, error) {
 
 // SendText sends a plain text message; returns the sent message ID.
 func (m *Manager) SendText(ctx context.Context, account, to, text string) (string, error) {
-	return m.SendTextMentioning(ctx, account, to, text, nil, false)
+	return m.SendTextWith(ctx, account, to, text, SendOptions{})
 }
 
-// SendTextMentioning sends a text that notifies the mentioned people. mentions
-// are numbers or JIDs; mentionAll mentions every member of the group `to`.
-func (m *Manager) SendTextMentioning(ctx context.Context, account, to, text string, mentions []string, mentionAll bool) (string, error) {
+// SendTextWith sends a text that can mention people and quote a message.
+func (m *Manager) SendTextWith(ctx context.Context, account, to, text string, opts SendOptions) (string, error) {
 	cli, err := m.clientFor(ctx, account)
 	if err != nil {
 		return "", err
@@ -765,24 +767,18 @@ func (m *Manager) SendTextMentioning(ctx context.Context, account, to, text stri
 	if err != nil {
 		return "", err
 	}
-	mentioned, err := resolveMentions(mentions)
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
 	}
-	if mentionAll {
-		if jid.Server != types.GroupServer {
-			return "", fmt.Errorf("mention_all needs a group, got %s", jid)
-		}
-		info, err := cli.GetGroupInfo(ctx, jid)
-		if err != nil {
-			return "", err
-		}
-		mentioned = append(mentioned, groupMembersExcept(info.Participants, cli.Store.GetJID(), cli.Store.GetLID())...)
-	}
-	resp, err := cli.SendMessage(ctx, jid, textMessage(text, mentioned))
+	msg := textMessage(text, ci)
+	resp, err := cli.SendMessage(ctx, jid, msg)
 	if err != nil {
 		return "", err
 	}
+	// WhatsApp does not echo our own sends back, so store it here: otherwise it
+	// is missing from find_messages and cannot be replied to.
+	m.recordOutbound(cli, jid, resp, msg, text, "")
 	return resp.ID, nil
 }
 
@@ -809,21 +805,15 @@ func groupMembersExcept(participants []types.GroupParticipant, self ...types.JID
 	return members
 }
 
-// textMessage is a plain Conversation unless someone is mentioned, since only
-// an extended text carries the mention list WhatsApp notifies.
-func textMessage(text string, mentioned []types.JID) *waE2E.Message {
-	if len(mentioned) == 0 {
+// textMessage is a plain Conversation unless it carries mentions or a quote,
+// which only an extended text can hold.
+func textMessage(text string, ci *waE2E.ContextInfo) *waE2E.Message {
+	if ci == nil {
 		return &waE2E.Message{Conversation: proto.String(text)}
-	}
-	ids := make([]string, 0, len(mentioned))
-	for _, j := range mentioned {
-		if !slices.Contains(ids, j.String()) {
-			ids = append(ids, j.String())
-		}
 	}
 	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 		Text:        proto.String(text),
-		ContextInfo: &waE2E.ContextInfo{MentionedJID: ids},
+		ContextInfo: ci,
 	}}
 }
 
@@ -988,9 +978,16 @@ func (m *Manager) SendList(ctx context.Context, account, to string, spec ListSpe
 	return SendResult{ID: resp.ID, Fallback: true, Err: err.Error()}, nil
 }
 
-// SendMedia uploads and sends an image/video/document/audio. `data` is base64 or
-// an http(s) URL; kind is one of image|video|document|audio.
+// SendMedia uploads and sends an image/video/document/audio. `data` is base64, an
+// http(s) URL or an upload id; kind is one of image|video|document|audio.
 func (m *Manager) SendMedia(ctx context.Context, account, to, kind, data, caption, mimeType, fileName string) (string, error) {
+	return m.SendMediaWith(ctx, account, to, kind, data, caption, mimeType, fileName, SendOptions{})
+}
+
+// SendMediaWith is SendMedia that can also mention people and quote a message.
+// An uploaded file is deleted once sent; after a failed send it stays until it
+// expires, so the send can be retried.
+func (m *Manager) SendMediaWith(ctx context.Context, account, to, kind, data, caption, mimeType, fileName string, opts SendOptions) (string, error) {
 	cli, err := m.clientFor(ctx, account)
 	if err != nil {
 		return "", err
@@ -999,9 +996,25 @@ func (m *Manager) SendMedia(ctx context.Context, account, to, kind, data, captio
 	if err != nil {
 		return "", err
 	}
-	raw, err := m.loadBytes(ctx, data)
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
+	}
+	uploaded := strings.HasPrefix(data, uploadPrefix)
+	var raw []byte
+	if uploaded {
+		raw, err = m.uploads.get(m.acct(account), data)
+	} else {
+		raw, err = m.loadBytes(ctx, data)
+	}
+	if err != nil {
+		return "", err
+	}
+	if uploaded && mimeType == "" && kind != "audio" {
+		mimeType = sniffMime(raw)
+	}
+	if uploaded && kind == "image" && mimeType != "image/jpeg" && mimeType != "image/png" {
+		return "", fmt.Errorf("WhatsApp shows only JPEG and PNG as photos and this file is %s; send it with mediatype document", mimeType)
 	}
 	var mt whatsmeow.MediaType
 	switch kind {
@@ -1024,25 +1037,29 @@ func (m *Manager) SendMedia(ctx context.Context, account, to, kind, data, captio
 	switch kind {
 	case "image":
 		msg.ImageMessage = &waE2E.ImageMessage{
-			Caption: strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType),
+			ContextInfo: ci,
+			Caption:     strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 		}
 	case "video":
 		msg.VideoMessage = &waE2E.VideoMessage{
-			Caption: strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType),
+			ContextInfo: ci,
+			Caption:     strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 		}
 	case "audio":
 		msg.AudioMessage = &waE2E.AudioMessage{
-			Mimetype: proto.String(orDefault(mimeType, "audio/ogg; codecs=opus")), PTT: proto.Bool(true),
+			ContextInfo: ci,
+			Mimetype:    proto.String(orDefault(mimeType, "audio/ogg; codecs=opus")), PTT: proto.Bool(true),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 		}
 	case "document":
 		msg.DocumentMessage = &waE2E.DocumentMessage{
-			Caption: strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType), FileName: strPtrOrNil(fileName),
+			ContextInfo: ci,
+			Caption:     strPtrOrNil(caption), Mimetype: strPtrOrNil(mimeType), FileName: strPtrOrNil(fileName),
 			URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 		}
@@ -1051,14 +1068,17 @@ func (m *Manager) SendMedia(ctx context.Context, account, to, kind, data, captio
 	if err != nil {
 		return "", err
 	}
-	m.recordOutboundMedia(cli, jid, resp, msg, orDefault(caption, fileName), kind)
+	if uploaded {
+		m.uploads.drop(strings.TrimPrefix(data, uploadPrefix))
+	}
+	m.recordOutbound(cli, jid, resp, msg, orDefault(caption, fileName), kind)
 	return resp.ID, nil
 }
 
-// recordOutboundMedia persists the upload metadata/keys already returned by
+// recordOutbound stores a message we sent. For media it persists the upload metadata/keys already returned by
 // cli.Upload on an outbound media send so whatsapp_download_media works for
 // sent media without re-downloading or storing file bytes in Postgres.
-func (m *Manager) recordOutboundMedia(cli *whatsmeow.Client, chatJID types.JID, resp whatsmeow.SendResponse, msg *waE2E.Message, body, kind string) {
+func (m *Manager) recordOutbound(cli *whatsmeow.Client, chatJID types.JID, resp whatsmeow.SendResponse, msg *waE2E.Message, body, kind string) {
 	if m.ingest == nil || cli == nil || cli.Store == nil {
 		return
 	}
@@ -1299,7 +1319,7 @@ func (m *Manager) SendSticker(ctx context.Context, account, to, data string) (st
 	if err != nil {
 		return "", err
 	}
-	m.recordOutboundMedia(cli, jid, resp, msg, "", "sticker")
+	m.recordOutbound(cli, jid, resp, msg, "", "sticker")
 	return resp.ID, nil
 }
 

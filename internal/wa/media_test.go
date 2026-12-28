@@ -197,7 +197,7 @@ func TestOutboundMediaPersistedAndIsolatedPerAccount(t *testing.T) {
 			PTT:           proto.Bool(true),
 		},
 	}
-	m.recordOutboundMedia(cliA, chatJID, whatsmeow.SendResponse{ID: "out_audio_1", Timestamp: time.Unix(1700000100, 0)}, sentMsg, "", "audio")
+	m.recordOutbound(cliA, chatJID, whatsmeow.SendResponse{ID: "out_audio_1", Timestamp: time.Unix(1700000100, 0)}, sentMsg, "", "audio")
 	cancel()
 	time.Sleep(30 * time.Millisecond)
 

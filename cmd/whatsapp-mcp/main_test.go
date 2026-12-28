@@ -94,6 +94,7 @@ func TestOAuthRouteSurface(t *testing.T) {
 		{"no gateway api without a token", false, "", http.MethodPost, "/api/send", http.StatusNotFound},
 		{"gateway api with a token", false, strings.Repeat("t", 32), http.MethodPost, "/api/send", -http.StatusNotFound},
 		{"mcp needs a bearer", false, "", http.MethodPost, "/mcp", http.StatusUnauthorized},
+		{"upload needs a valid ticket", false, "", http.MethodPut, "/upload/guess", http.StatusNotFound},
 		{"healthz", false, "", http.MethodGet, "/healthz", http.StatusOK},
 	}
 	for _, c := range cases {

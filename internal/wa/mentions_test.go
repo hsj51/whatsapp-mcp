@@ -8,7 +8,7 @@ import (
 )
 
 func TestTextWithoutMentionsStaysPlain(t *testing.T) {
-	msg := textMessage("oi", nil)
+	msg := textMessage("oi", mentionContext(nil))
 	if msg.GetConversation() != "oi" || msg.GetExtendedTextMessage() != nil {
 		t.Fatalf("plain text became %v", msg)
 	}
@@ -17,7 +17,7 @@ func TestTextWithoutMentionsStaysPlain(t *testing.T) {
 func TestMentionsAreCarriedOnceEach(t *testing.T) {
 	ana := types.NewJID("5511111111111", types.DefaultUserServer)
 	bia := types.NewJID("22222", types.HiddenUserServer)
-	msg := textMessage("@5511111111111 bom dia", []types.JID{ana, bia, ana})
+	msg := textMessage("@5511111111111 bom dia", mentionContext([]types.JID{ana, bia, ana}))
 	ext := msg.GetExtendedTextMessage()
 	if ext.GetText() != "@5511111111111 bom dia" {
 		t.Fatalf("text = %q", ext.GetText())

@@ -187,6 +187,10 @@ func main() {
 				mcpserver.AddAdminTools(adminSrv, members, admins, cfg.PublicURL+"/mcp")
 			}
 		}
+		mcpserver.AddUploadTool(srv, mgr, cfg.PublicURL)
+		if adminSrv != nil {
+			mcpserver.AddUploadTool(adminSrv, mgr, cfg.PublicURL)
+		}
 		if settings.sendLimit {
 			limiter := mcpserver.NewSendLimiter(cfg.SendRatePerMinute, cfg.SendRateBurst)
 			mcpserver.LimitSends(srv, limiter)

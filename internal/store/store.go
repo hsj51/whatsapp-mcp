@@ -484,6 +484,23 @@ func (s *Store) GetMedia(ctx context.Context, account, msgID string) ([]byte, st
 	return media, mtype.String, nil
 }
 
+// GetMessage returns one stored message with its media proto, or nil if account
+// has no message with that id.
+func (s *Store) GetMessage(ctx context.Context, account, msgID string) (*Message, error) {
+	var m Message
+	err := s.db.QueryRowContext(ctx, s.reb(
+		`SELECT id,chat_jid,COALESCE(sender_jid,''),from_me,COALESCE(ts,0),COALESCE(body,''),COALESCE(media_type,''),media
+		 FROM messages WHERE account_jid=? AND id=?`), account, msgID).
+		Scan(&m.ID, &m.ChatJID, &m.SenderJID, &m.FromMe, &m.TS, &m.Body, &m.MediaType, &m.MediaProto)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
 // ListChats returns chats for an account, most-recent first.
 func (s *Store) ListChats(ctx context.Context, account string, limit int) ([]Chat, error) {
 	if limit <= 0 || limit > 500 {

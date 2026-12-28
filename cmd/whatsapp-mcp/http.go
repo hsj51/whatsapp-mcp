@@ -9,6 +9,7 @@ import (
 	"github.com/AriOliv/whatsapp-mcp/internal/config"
 	"github.com/AriOliv/whatsapp-mcp/internal/formweb"
 	"github.com/AriOliv/whatsapp-mcp/internal/httpapi"
+	"github.com/AriOliv/whatsapp-mcp/internal/mcpserver"
 	"github.com/AriOliv/whatsapp-mcp/internal/oauth"
 	"github.com/AriOliv/whatsapp-mcp/internal/wa"
 )
@@ -65,7 +66,8 @@ func healthHandler(src healthSource) http.HandlerFunc {
 }
 
 // oauthMux is the HTTP surface of OAuth mode: the authorization server, the
-// pairing login, /mcp behind the bearer guard, /healthz, and /f/* and /api/*
+// pairing login, /mcp behind the bearer guard, /upload/{ticket} (the one-time
+// ticket is the credential), /healthz, and /f/* and /api/*
 // only when explicitly enabled. members nil lets anyone pair.
 func oauthMux(cfg config.Config, st *oauth.Store, mgr *wa.Manager, mcpHandler http.Handler, gwAccounts map[string]bool, members *oauth.Members) (*http.ServeMux, *oauth.Handlers) {
 	mux := http.NewServeMux()
@@ -79,6 +81,7 @@ func oauthMux(cfg config.Config, st *oauth.Store, mgr *wa.Manager, mcpHandler ht
 		api.Register(mux)
 	}
 	mux.Handle("GET /healthz", healthHandler(mgr))
+	mux.Handle("PUT /upload/{ticket}", mcpserver.UploadHandler(mgr))
 	return mux, h
 }
 
