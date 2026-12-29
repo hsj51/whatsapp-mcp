@@ -56,6 +56,7 @@ function ChatItem({ chat, onOpen }: { chat: ChatRow; onOpen: (c: ChatRow) => voi
               {media}
             </span>
           ) : null}
+          {chat.deleted ? <span class="cap" style={{ flex: "none" }}>Apagada:</span> : null}
           <span class="cap truncate">{preview || (media ? "" : "Sem mensagens")}</span>
         </div>
       </div>

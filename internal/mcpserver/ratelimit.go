@@ -28,6 +28,13 @@ var sendTools = map[string]bool{
 	"whatsapp_send_flow":                true,
 	"whatsapp_send_list":                true,
 	"whatsapp_update_message":           true,
+	"whatsapp_forward_message":          true,
+	"whatsapp_post_status":              true,
+	"whatsapp_set_disappearing":         true,
+	"whatsapp_group_update":             true,
+	"whatsapp_group_join":               true,
+	"whatsapp_group_requests":           true,
+	"whatsapp_community":                true,
 	"whatsapp_group_create":             true,
 	"whatsapp_group_update_participant": true,
 }

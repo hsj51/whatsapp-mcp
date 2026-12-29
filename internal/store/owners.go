@@ -97,6 +97,7 @@ func (s *Store) DeleteAccountData(ctx context.Context, account string) error {
 		args []any
 	}{
 		{`DELETE FROM messages WHERE account_jid IN (?,?)`, []any{account, jid}},
+		{`DELETE FROM message_events WHERE account_jid IN (?,?)`, []any{account, jid}},
 		{`DELETE FROM chats WHERE account_jid IN (?,?)`, []any{account, jid}},
 		{`DELETE FROM forms WHERE account_jid IN (?,?)`, []any{account, jid}},
 		{`DELETE FROM webhook_outbox WHERE account_jid IN (?,?)`, []any{account, jid}},

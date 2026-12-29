@@ -88,6 +88,9 @@ func (m *Manager) deleteStored(ctx context.Context, account string) error {
 			return fmt.Errorf("purge: %w", err)
 		}
 	}
+	if m.live != nil {
+		m.live.forget(account)
+	}
 	if m.purgeHook != nil {
 		if err := m.purgeHook(ctx, account); err != nil {
 			return fmt.Errorf("purge: %w", err)

@@ -54,6 +54,8 @@ type chatView struct {
 	MediaType    string `json:"media_type,omitempty"`
 	FromMe       bool   `json:"from_me,omitempty"`
 	PictureURL   string `json:"picture_url,omitempty"`
+	UnreadCount  int    `json:"unread_count,omitempty"`
+	Deleted      bool   `json:"deleted,omitempty"` // the previewed message was deleted for everyone
 }
 
 type chatsView struct {
@@ -77,14 +79,15 @@ func chatKindOf(jid string) string {
 	}
 }
 
-func newChatsView(chats []appstore.Chat, previews map[string]appstore.Message, acct *accountSummary) chatsView {
+func newChatsView(chats []appstore.Chat, previews map[string]appstore.Message, unread map[string]int, acct *accountSummary) chatsView {
 	out := make([]chatView, 0, len(chats))
 	for _, c := range chats {
-		v := chatView{JID: c.JID, Name: c.Name, LastTSMillis: c.LastTS, Kind: chatKindOf(c.JID)}
+		v := chatView{JID: c.JID, Name: c.Name, LastTSMillis: c.LastTS, Kind: chatKindOf(c.JID), UnreadCount: unread[c.JID]}
 		if m, ok := previews[c.JID]; ok {
 			v.Preview = truncate(m.Body, 120)
 			v.MediaType = m.MediaType
 			v.FromMe = m.FromMe
+			v.Deleted = m.DeletedTS != 0
 		}
 		out = append(out, v)
 	}
@@ -103,6 +106,10 @@ type messageView struct {
 	Body       string `json:"body"`
 	MediaType  string `json:"media_type,omitempty"`
 	HasMedia   bool   `json:"has_media,omitempty"`
+	ChatName   string `json:"chat_name,omitempty"` // search results only
+	Deleted    bool   `json:"deleted,omitempty"`   // deleted for everyone; the content was kept
+	DeletedAt  int64  `json:"deleted_at_millis,omitempty"`
+	wa.Activity
 }
 
 type messagesView struct {
@@ -119,7 +126,7 @@ type chatRef struct {
 	ParticipantCount int    `json:"participant_count,omitempty"`
 }
 
-func newMessagesView(chat chatRef, msgs []appstore.Message, names map[string]string, hasMore bool) messagesView {
+func newMessagesView(chat chatRef, msgs []appstore.Message, names map[string]string, acts map[string]wa.Activity, hasMore bool) messagesView {
 	out := make([]messageView, 0, len(msgs))
 	for _, m := range msgs {
 		out = append(out, messageView{
@@ -132,6 +139,9 @@ func newMessagesView(chat chatRef, msgs []appstore.Message, names map[string]str
 			Body:       m.Body,
 			MediaType:  m.MediaType,
 			HasMedia:   m.MediaType != "",
+			Deleted:    m.DeletedTS != 0,
+			DeletedAt:  m.DeletedTS,
+			Activity:   acts[m.ID],
 		})
 	}
 	if chat.Kind == "" {

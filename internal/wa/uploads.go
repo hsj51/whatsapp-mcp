@@ -34,7 +34,8 @@ var (
 
 type upload struct {
 	account string
-	size    int64 // reserved before the body is read
+	msgID   string // set on a download link: the message whose file it serves
+	size    int64  // reserved before the body is read
 	used    bool
 	data    []byte // nil until the whole file has arrived
 	expiry  *time.Timer
@@ -56,7 +57,7 @@ func uploadID(ticket string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func (u *uploads) create(account string) (ticket, media string, err error) {
+func (u *uploads) create(account, msgID string) (ticket, media string, err error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", "", err
@@ -74,7 +75,7 @@ func (u *uploads) create(account string) (ticket, media string, err error) {
 	if n >= maxUploadsPerAccount {
 		return "", "", ErrUploadFull
 	}
-	u.byID[id] = &upload{account: account, expiry: time.AfterFunc(UploadTTL, func() { u.drop(id) })}
+	u.byID[id] = &upload{account: account, msgID: msgID, expiry: time.AfterFunc(UploadTTL, func() { u.drop(id) })}
 	return ticket, uploadPrefix + id, nil
 }
 
@@ -86,7 +87,7 @@ func (u *uploads) receive(ticket string, body io.Reader, size int64) ([]byte, er
 	up := u.byID[id]
 	var err error
 	switch {
-	case up == nil || up.used:
+	case up == nil || up.used || up.msgID != "":
 		err = ErrUploadLink
 	case size <= 0 || size > MaxUploadBytes:
 		err = ErrUploadSize
@@ -115,6 +116,20 @@ func (u *uploads) receive(ticket string, body io.Reader, size int64) ([]byte, er
 	return data, nil
 }
 
+// takeDownload uses up a download ticket.
+func (u *uploads) takeDownload(ticket string) (account, msgID string, ok bool) {
+	id := uploadID(ticket)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	up := u.byID[id]
+	if up == nil || up.msgID == "" {
+		return "", "", false
+	}
+	up.expiry.Stop()
+	delete(u.byID, id)
+	return up.account, up.msgID, true
+}
+
 func (u *uploads) get(account, media string) ([]byte, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
@@ -138,10 +153,17 @@ func (u *uploads) drop(id string) {
 	}
 }
 
+// dropUpload deletes an uploaded file once it was used; other media is ignored.
+func (m *Manager) dropUpload(data string) {
+	if id, ok := strings.CutPrefix(data, uploadPrefix); ok {
+		m.uploads.drop(id)
+	}
+}
+
 // CreateUpload opens a one-time upload for account. ticket goes in the upload
 // link; media is what SendMedia takes once the file has arrived.
 func (m *Manager) CreateUpload(account string) (ticket, media string, err error) {
-	return m.uploads.create(m.acct(account))
+	return m.uploads.create(m.acct(account), "")
 }
 
 // ReceiveUpload stores the file sent to an upload link.

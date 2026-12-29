@@ -40,6 +40,9 @@ type ingestItem struct {
 	// placeholder marks a row that must not overwrite an existing message: the
 	// decrypted version may already have been stored (see SavePlaceholder).
 	placeholder bool
+	// apply, if set, is run instead of storing msg: a change to an earlier
+	// message, kept in the same queue so it never overtakes it.
+	apply func(ctx context.Context) error
 }
 
 // startIngest launches the single writer that drains received messages into the
@@ -78,7 +81,16 @@ func (m *Manager) enqueuePlaceholder(account string, msg appstore.Message) {
 	m.enqueue(ingestItem{account: account, msg: msg, placeholder: true})
 }
 
+// enqueueWork queues a change to stored messages, after everything received
+// before it.
+func (m *Manager) enqueueWork(account string, apply func(ctx context.Context) error) {
+	m.enqueue(ingestItem{account: account, apply: apply})
+}
+
 func (m *Manager) enqueue(it ingestItem) {
+	if m.ingest == nil {
+		return
+	}
 	select {
 	case m.ingest <- it:
 	default:
@@ -95,6 +107,13 @@ func (m *Manager) writeMessage(it ingestItem) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ingestWriteTimeout)
 	defer cancel()
+	if it.apply != nil {
+		if err := it.apply(ctx); err != nil {
+			n := m.ingestFailed.Add(1)
+			m.warnThrottled(&m.ingestFailLog, "storing received changes is failing (%d so far), last error: %v", n, err)
+		}
+		return
+	}
 	save := m.store.SaveMessage
 	if it.placeholder {
 		save = m.store.SavePlaceholder

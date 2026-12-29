@@ -38,7 +38,7 @@ func TestUploadLinkFromToolIsServed(t *testing.T) {
 	mux, _ := oauthMux(cfg, oauth.NewStore(cfg.JWTSecret, cfg.PublicURL, cfg.PublicURL+"/mcp", db, mgr.HasDevice), mgr, http.NotFoundHandler(), nil, nil)
 
 	srv := mcpserver.Build(mgr)
-	mcpserver.AddUploadTool(srv, mgr, cfg.PublicURL)
+	mcpserver.AddFileTools(srv, mgr, cfg.PublicURL)
 	ct, stt := mcp.NewInMemoryTransports()
 	if _, err := srv.Connect(ctx, stt, nil); err != nil {
 		t.Fatal(err)

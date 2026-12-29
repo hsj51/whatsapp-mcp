@@ -86,6 +86,7 @@ function Bubble({ msg, isGroup }: { msg: MessageRow; isGroup: boolean }) {
       {msg.has_media ? <Media msg={msg} /> : null}
       {msg.body ? <div>{msg.body}</div> : null}
       <div class="msg-meta">
+        {msg.deleted ? <span>Apagada para todos</span> : null}
         <time dateTime={new Date(msg.ts_millis).toISOString()} title={fullTime(msg.ts_millis)}>
           {timeOnly(msg.ts_millis)}
         </time>

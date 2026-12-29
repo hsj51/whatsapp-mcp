@@ -87,6 +87,7 @@ type Manager struct {
 	pictures  *pictureCache // profile-picture URLs for list rows (see pictures.go)
 
 	uploads *uploads // files waiting to be sent (see uploads.go)
+	live    *live    // presence and calls (see social.go)
 
 	groupNameCache      *namesCache // account -> joined-group subjects
 	newsletterNameCache *namesCache // account -> subscribed-newsletter names
@@ -149,6 +150,7 @@ func New(ctx context.Context, db *sql.DB, isPG bool, st *appstore.Store, deviceN
 		outboxKick:          make(chan struct{}, 1),
 		pictures:            newPictureCache(),
 		uploads:             newUploads(),
+		live:                newLive(),
 		groupNameCache:      newNamesCache(groupNameTTL, logSlowRefresh(logger, "joined groups")),
 		newsletterNameCache: newNamesCache(groupNameTTL, logSlowRefresh(logger, "newsletters")),
 	}
@@ -612,6 +614,7 @@ func (m *Manager) handler(cli *whatsmeow.Client) func(any) {
 				mt       string
 				mediaRaw []byte
 			)
+			changes := m.noteActivity(acct, cli, v)
 			if v.IsViewOnce || isViewOnceMessage(v.RawMessage) || isViewOnceMessage(v.Message) {
 				body = viewOnceBody
 				mt = "view_once"
@@ -624,6 +627,14 @@ func (m *Manager) handler(cli *whatsmeow.Client) func(any) {
 				if mt != "" {
 					mediaRaw, _ = slimMediaProto(v.Message)
 				}
+			}
+			if changes || (body == "" && mt == "") {
+				// Nothing to show as a message. If it first arrived unreadable,
+				// its placeholder row has served its purpose.
+				m.enqueueWork(acct, func(ctx context.Context) error {
+					return m.store.DropPlaceholder(ctx, acct, v.Info.ID, undecryptableBody)
+				})
+				return
 			}
 			var chatName string
 			if !v.Info.IsFromMe && !v.Info.IsGroup && v.Info.Chat.Server != types.NewsletterServer && v.Info.Chat.String() != "status@broadcast" {
@@ -639,6 +650,9 @@ func (m *Manager) handler(cli *whatsmeow.Client) func(any) {
 				MediaType:  mt,
 				MediaProto: mediaRaw,
 				ChatName:   chatName,
+			}
+			if mt != "view_once" {
+				addExtras(&msg, v.Message)
 			}
 			m.enqueueMessage(acct, msg, m.inboundFor(context.Background(), acct, v, msg))
 		case *events.UndecryptableMessage:
@@ -663,6 +677,17 @@ func (m *Manager) handler(cli *whatsmeow.Client) func(any) {
 				TS:        v.Info.Timestamp.UnixMilli(),
 				Body:      undecryptableBody,
 			}) // no webhook push: there is no content to deliver yet
+		case *events.Receipt:
+			m.noteReceipt(accountKey(cli.Store.ID), v)
+		case *events.MarkChatAsRead:
+			if v.Action.GetRead() {
+				acct := accountKey(cli.Store.ID)
+				m.enqueueWork(acct, func(ctx context.Context) error {
+					return m.markChatRead(ctx, acct, v.JID, nil, v.Timestamp)
+				})
+			}
+		case *events.Presence, *events.ChatPresence, *events.CallOffer, *events.CallOfferNotice, *events.CallTerminate:
+			m.noteLive(accountKey(cli.Store.ID), evt)
 		case *events.HistorySync:
 			m.enqueueHistorySync(accountKey(cli.Store.ID), cli, v.Data)
 		case *events.LoggedOut:
@@ -772,6 +797,9 @@ func (m *Manager) SendTextWith(ctx context.Context, account, to, text string, op
 		return "", err
 	}
 	msg := textMessage(text, ci)
+	if jid == types.StatusBroadcastJID {
+		msg = statusText(text)
+	}
 	resp, err := cli.SendMessage(ctx, jid, msg)
 	if err != nil {
 		return "", err
@@ -814,6 +842,17 @@ func textMessage(text string, ci *waE2E.ContextInfo) *waE2E.Message {
 	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 		Text:        proto.String(text),
 		ContextInfo: ci,
+	}}
+}
+
+// statusText is a text status: phones draw it as a card, so it carries a
+// background and a font like the ones they post themselves.
+func statusText(text string) *waE2E.Message {
+	return &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:           proto.String(text),
+		BackgroundArgb: proto.Uint32(0xFF1F6E5A),
+		TextArgb:       proto.Uint32(0xFFFFFFFF),
+		Font:           waE2E.ExtendedTextMessage_SYSTEM.Enum(),
 	}}
 }
 
@@ -1001,12 +1040,7 @@ func (m *Manager) SendMediaWith(ctx context.Context, account, to, kind, data, ca
 		return "", err
 	}
 	uploaded := strings.HasPrefix(data, uploadPrefix)
-	var raw []byte
-	if uploaded {
-		raw, err = m.uploads.get(m.acct(account), data)
-	} else {
-		raw, err = m.loadBytes(ctx, data)
-	}
+	raw, err := m.loadMedia(ctx, account, data)
 	if err != nil {
 		return "", err
 	}
@@ -1029,7 +1063,14 @@ func (m *Manager) SendMediaWith(ctx context.Context, account, to, kind, data, ca
 	default:
 		return "", fmt.Errorf("unknown media kind %q", kind)
 	}
-	up, err := cli.Upload(ctx, raw, mt)
+	var up whatsmeow.UploadResponse
+	var extra whatsmeow.SendRequestExtra
+	if jid.Server == types.NewsletterServer { // channels are public, so their media is not encrypted
+		up, err = cli.UploadNewsletter(ctx, raw, mt)
+		extra.MediaHandle = up.Handle
+	} else {
+		up, err = cli.Upload(ctx, raw, mt)
+	}
 	if err != nil {
 		return "", fmt.Errorf("upload: %w", err)
 	}
@@ -1064,13 +1105,11 @@ func (m *Manager) SendMediaWith(ctx context.Context, account, to, kind, data, ca
 			FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 		}
 	}
-	resp, err := cli.SendMessage(ctx, jid, msg)
+	resp, err := cli.SendMessage(ctx, jid, msg, extra)
 	if err != nil {
 		return "", err
 	}
-	if uploaded {
-		m.uploads.drop(strings.TrimPrefix(data, uploadPrefix))
-	}
+	m.dropUpload(data)
 	m.recordOutbound(cli, jid, resp, msg, orDefault(caption, fileName), kind)
 	return resp.ID, nil
 }
@@ -1095,7 +1134,7 @@ func (m *Manager) recordOutbound(cli *whatsmeow.Client, chatJID types.JID, resp 
 		ts = time.Now()
 	}
 	mediaRaw, _ := slimMediaProto(msg)
-	m.enqueueMessage(acct, appstore.Message{
+	out := appstore.Message{
 		ID:         resp.ID,
 		ChatJID:    chatJID.String(),
 		SenderJID:  sender,
@@ -1104,7 +1143,9 @@ func (m *Manager) recordOutbound(cli *whatsmeow.Client, chatJID types.JID, resp 
 		Body:       body,
 		MediaType:  kind,
 		MediaProto: mediaRaw,
-	}, nil)
+	}
+	addExtras(&out, msg)
+	m.enqueueMessage(acct, out, nil)
 }
 
 // React reacts to a message (empty emoji removes the reaction).
@@ -1123,11 +1164,25 @@ func (m *Manager) React(ctx context.Context, account, chat, sender, msgID, emoji
 			return "", err
 		}
 	}
+	acct := m.acct(account)
+	// WhatsApp files a reaction under the author of the message, which in a
+	// group (or on our own message) is not the chat.
+	if stored, err := m.store.GetMessage(ctx, acct, msgID); err == nil && stored != nil {
+		if stored.FromMe {
+			senderJID = cli.Store.GetJID().ToNonAD()
+		} else if author, err := types.ParseJID(stored.SenderJID); err == nil && author.User != "" {
+			senderJID = author.ToNonAD()
+		}
+	}
 	msg := cli.BuildReaction(chatJID, senderJID, types.MessageID(msgID), emoji)
 	resp, err := cli.SendMessage(ctx, chatJID, msg)
 	if err != nil {
 		return "", err
 	}
+	m.enqueueWork(acct, func(ctx context.Context) error {
+		return m.saveEvents(ctx, acct, chatJID, []appstore.Event{{MsgID: msgID, Actor: appstore.ActorMe,
+			Kind: appstore.EventReaction, Value: emoji, TS: resp.Timestamp.UnixMilli()}})
+	})
 	return resp.ID, nil
 }
 
@@ -1270,8 +1325,11 @@ func (m *Manager) UpdateParticipants(ctx context.Context, account, groupJID, act
 	default:
 		return fmt.Errorf("unknown action %q", action)
 	}
-	_, err = cli.UpdateGroupParticipants(ctx, jid, jids, change)
-	return err
+	res, err := cli.UpdateGroupParticipants(ctx, jid, jids, change)
+	if err != nil {
+		return err
+	}
+	return participantErrors(res)
 }
 
 // SetGroupName changes a group's subject.
@@ -1301,8 +1359,12 @@ func (m *Manager) LeaveGroup(ctx context.Context, account, groupJID string) erro
 }
 
 // SendSticker sends a webp sticker (URL or base64).
-func (m *Manager) SendSticker(ctx context.Context, account, to, data string) (string, error) {
+func (m *Manager) SendSticker(ctx context.Context, account, to, data string, opts SendOptions) (string, error) {
 	cli, jid, raw, err := m.prep(ctx, account, to, data)
+	if err != nil {
+		return "", err
+	}
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
 	}
@@ -1311,20 +1373,22 @@ func (m *Manager) SendSticker(ctx context.Context, account, to, data string) (st
 		return "", fmt.Errorf("upload: %w", err)
 	}
 	msg := &waE2E.Message{StickerMessage: &waE2E.StickerMessage{
-		Mimetype: proto.String("image/webp"),
-		URL:      &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
+		ContextInfo: ci,
+		Mimetype:    proto.String("image/webp"),
+		URL:         &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 		FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: &up.FileLength,
 	}}
 	resp, err := cli.SendMessage(ctx, jid, msg)
 	if err != nil {
 		return "", err
 	}
+	m.dropUpload(data)
 	m.recordOutbound(cli, jid, resp, msg, "", "sticker")
 	return resp.ID, nil
 }
 
 // SendLocation sends a location pin.
-func (m *Manager) SendLocation(ctx context.Context, account, to string, lat, lon float64, name, address string) (string, error) {
+func (m *Manager) SendLocation(ctx context.Context, account, to string, lat, lon float64, name, address string, opts SendOptions) (string, error) {
 	cli, err := m.clientFor(ctx, account)
 	if err != nil {
 		return "", err
@@ -1333,39 +1397,53 @@ func (m *Manager) SendLocation(ctx context.Context, account, to string, lat, lon
 	if err != nil {
 		return "", err
 	}
-	resp, err := cli.SendMessage(ctx, jid, &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
-		DegreesLatitude: proto.Float64(lat), DegreesLongitude: proto.Float64(lon),
-		Name: strPtrOrNil(name), Address: strPtrOrNil(address),
-	}})
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
 	}
+	msg := &waE2E.Message{LocationMessage: &waE2E.LocationMessage{
+		ContextInfo:     ci,
+		DegreesLatitude: proto.Float64(lat), DegreesLongitude: proto.Float64(lon),
+		Name: strPtrOrNil(name), Address: strPtrOrNil(address),
+	}}
+	resp, err := cli.SendMessage(ctx, jid, msg)
+	if err != nil {
+		return "", err
+	}
+	m.recordOutbound(cli, jid, resp, msg, messageText(msg), "")
 	return resp.ID, nil
 }
 
 // SendContact sends a single contact card.
-func (m *Manager) SendContact(ctx context.Context, account, to, fullName, phone string) (string, error) {
+func (m *Manager) SendContact(ctx context.Context, account, to, fullName, phone string, opts SendOptions) (string, error) {
 	cli, err := m.clientFor(ctx, account)
 	if err != nil {
 		return "", err
 	}
 	jid, err := resolveJID(to)
+	if err != nil {
+		return "", err
+	}
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
 	}
 	waid := onlyDigits(phone)
 	vcard := fmt.Sprintf("BEGIN:VCARD\nVERSION:3.0\nFN:%s\nTEL;type=CELL;type=VOICE;waid=%s:%s\nEND:VCARD", fullName, waid, phone)
-	resp, err := cli.SendMessage(ctx, jid, &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+	msg := &waE2E.Message{ContactMessage: &waE2E.ContactMessage{
+		ContextInfo: ci,
 		DisplayName: proto.String(fullName), Vcard: proto.String(vcard),
-	}})
+	}}
+	resp, err := cli.SendMessage(ctx, jid, msg)
 	if err != nil {
 		return "", err
 	}
+	m.recordOutbound(cli, jid, resp, msg, fullName, "")
 	return resp.ID, nil
 }
 
 // SendPoll sends a poll.
-func (m *Manager) SendPoll(ctx context.Context, account, to, name string, options []string, selectable int) (string, error) {
+func (m *Manager) SendPoll(ctx context.Context, account, to, name string, options []string, selectable int, opts SendOptions) (string, error) {
 	cli, err := m.clientFor(ctx, account)
 	if err != nil {
 		return "", err
@@ -1377,10 +1455,17 @@ func (m *Manager) SendPoll(ctx context.Context, account, to, name string, option
 	if selectable <= 0 {
 		selectable = 1
 	}
-	resp, err := cli.SendMessage(ctx, jid, cli.BuildPollCreation(name, options, selectable))
+	ci, err := m.contextInfo(ctx, cli, account, jid, opts)
 	if err != nil {
 		return "", err
 	}
+	msg := cli.BuildPollCreation(name, options, selectable)
+	msg.PollCreationMessage.ContextInfo = ci
+	resp, err := cli.SendMessage(ctx, jid, msg)
+	if err != nil {
+		return "", err
+	}
+	m.recordOutbound(cli, jid, resp, msg, name, "")
 	return resp.ID, nil
 }
 
@@ -1402,6 +1487,10 @@ func (m *Manager) DeleteMessage(ctx context.Context, account, chat, msgID string
 	if err != nil {
 		return "", err
 	}
+	acct := m.acct(account)
+	m.enqueueWork(acct, func(ctx context.Context) error {
+		return m.changeMessage(ctx, acct, ownInfo(chatJID), msgID, func() error { return m.store.MarkDeleted(ctx, acct, msgID, resp.Timestamp.UnixMilli()) })
+	})
 	return resp.ID, nil
 }
 
@@ -1420,7 +1509,16 @@ func (m *Manager) EditMessage(ctx context.Context, account, chat, msgID, newText
 	if err != nil {
 		return "", err
 	}
+	acct := m.acct(account)
+	m.enqueueWork(acct, func(ctx context.Context) error {
+		return m.changeMessage(ctx, acct, ownInfo(chatJID), msgID, func() error { return m.store.EditBody(ctx, acct, msgID, newText) })
+	})
 	return resp.ID, nil
+}
+
+// ownInfo describes a change this account made in chat.
+func ownInfo(chat types.JID) types.MessageInfo {
+	return types.MessageInfo{MessageSource: types.MessageSource{Chat: chat, IsFromMe: true}}
 }
 
 // SetPresence sets global presence: available | unavailable.
@@ -1481,7 +1579,11 @@ func (m *Manager) MarkRead(ctx context.Context, account, chat, sender string, id
 	for _, s := range ids {
 		msgIDs = append(msgIDs, types.MessageID(s))
 	}
-	return cli.MarkRead(ctx, msgIDs, time.Now(), chatJID, senderJID)
+	now := time.Now()
+	if err := cli.MarkRead(ctx, msgIDs, now, chatJID, senderJID); err != nil {
+		return err
+	}
+	return m.markChatRead(ctx, m.acct(account), chatJID, ids, now)
 }
 
 // prep resolves the client + JID and loads media bytes in one shot.
@@ -1494,7 +1596,7 @@ func (m *Manager) prep(ctx context.Context, account, to, data string) (*whatsmeo
 	if err != nil {
 		return nil, types.JID{}, nil, err
 	}
-	raw, err := m.loadBytes(ctx, data)
+	raw, err := m.loadMedia(ctx, account, data)
 	if err != nil {
 		return nil, types.JID{}, nil, err
 	}
@@ -1710,18 +1812,11 @@ func (m *Manager) DownloadMedia(ctx context.Context, account, msgID string) ([]b
 	if err != nil {
 		return nil, "", "", err
 	}
-	raw, _, err := m.store.GetMedia(ctx, m.acct(account), msgID)
+	msg, err := m.storedMedia(ctx, m.acct(account), msgID)
 	if err != nil {
 		return nil, "", "", err
 	}
-	if len(raw) == 0 {
-		return nil, "", "", fmt.Errorf("no downloadable media stored for message %q — only media received or sent after media support was enabled can be downloaded", msgID)
-	}
-	var msg waE2E.Message
-	if err := proto.Unmarshal(raw, &msg); err != nil {
-		return nil, "", "", fmt.Errorf("decode stored media: %w", err)
-	}
-	dl, mime, name := mediaPart(&msg, msgID)
+	dl, mime, name := mediaPart(msg, msgID)
 	if dl == nil {
 		return nil, "", "", fmt.Errorf("message %q carries no downloadable media", msgID)
 	}
@@ -2206,20 +2301,24 @@ func messageText(m *waE2E.Message) string {
 	if lm := m.GetListMessage(); lm != nil {
 		return lm.GetDescription()
 	}
-	if pm := m.GetPollCreationMessage(); pm != nil {
-		return pm.GetName()
-	}
-	if pm := m.GetPollCreationMessageV2(); pm != nil {
-		return pm.GetName()
-	}
-	if pm := m.GetPollCreationMessageV3(); pm != nil {
+	if pm := pollOf(m); pm != nil {
 		return pm.GetName()
 	}
 	if loc := m.GetLocationMessage(); loc != nil {
-		if loc.GetName() != "" {
-			return loc.GetName()
+		if s := orDefault(loc.GetName(), loc.GetAddress()); s != "" {
+			return s
 		}
-		return loc.GetAddress()
+		return fmt.Sprintf("[location %.6f, %.6f]", loc.GetDegreesLatitude(), loc.GetDegreesLongitude())
+	}
+	if loc := m.GetLiveLocationMessage(); loc != nil {
+		return strings.TrimSpace(fmt.Sprintf("[live location %.6f, %.6f] %s", loc.GetDegreesLatitude(), loc.GetDegreesLongitude(), loc.GetCaption()))
+	}
+	if ca := m.GetContactsArrayMessage(); ca != nil {
+		names := make([]string, 0, len(ca.GetContacts()))
+		for _, c := range ca.GetContacts() {
+			names = append(names, c.GetDisplayName())
+		}
+		return "[contacts] " + strings.Join(names, ", ")
 	}
 	if cm := m.GetContactMessage(); cm != nil {
 		return cm.GetDisplayName()
@@ -2286,6 +2385,14 @@ func resolveJIDs(items []string) ([]types.JID, error) {
 		out = append(out, j)
 	}
 	return out, nil
+}
+
+// loadMedia returns the bytes of an upload id, URL or base64 string.
+func (m *Manager) loadMedia(ctx context.Context, account, data string) ([]byte, error) {
+	if strings.HasPrefix(data, uploadPrefix) {
+		return m.uploads.get(m.acct(account), data)
+	}
+	return m.loadBytes(ctx, data)
 }
 
 func (m *Manager) loadBytes(ctx context.Context, data string) ([]byte, error) {

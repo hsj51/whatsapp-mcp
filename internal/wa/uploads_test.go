@@ -13,7 +13,7 @@ import (
 
 func TestUploadIsSingleUseOwnedAndDeleted(t *testing.T) {
 	u := newUploads()
-	ticket, media, err := u.create("a")
+	ticket, media, err := u.create("a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestUploadIsSingleUseOwnedAndDeleted(t *testing.T) {
 
 func TestUploadLimits(t *testing.T) {
 	u := newUploads()
-	ticket, _, _ := u.create("a")
+	ticket, _, _ := u.create("a", "")
 	for _, size := range []int64{-1, 0, MaxUploadBytes + 1} {
 		if _, err := u.receive(ticket, strings.NewReader("x"), size); !errors.Is(err, ErrUploadSize) {
 			t.Fatalf("size %d: %v", size, err)
@@ -51,14 +51,14 @@ func TestUploadLimits(t *testing.T) {
 		t.Fatalf("truncated upload: err=%v held=%d", err, u.held)
 	}
 	for i := 0; i < maxUploadsPerAccount; i++ {
-		if _, _, err := u.create("a"); err != nil {
+		if _, _, err := u.create("a", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := u.create("a"); !errors.Is(err, ErrUploadFull) {
+	if _, _, err := u.create("a", ""); !errors.Is(err, ErrUploadFull) {
 		t.Fatalf("over the per-account cap: %v", err)
 	}
-	ticket, _, _ = u.create("b")
+	ticket, _, _ = u.create("b", "")
 	u.held = maxHeldBytes
 	if _, err := u.receive(ticket, strings.NewReader("x"), 1); !errors.Is(err, ErrUploadFull) {
 		t.Fatalf("over the memory cap: %v", err)

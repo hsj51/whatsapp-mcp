@@ -193,7 +193,7 @@ func extractHistoryMessage(cli *whatsmeow.Client, chatJID types.JID, chatName st
 		resolvedChatName = strings.TrimSpace(evt.Info.PushName)
 	}
 
-	return appstore.Message{
+	out := appstore.Message{
 		ID:         evt.Info.ID,
 		ChatJID:    chatJID.String(),
 		SenderJID:  evt.Info.Sender.String(),
@@ -203,7 +203,11 @@ func extractHistoryMessage(cli *whatsmeow.Client, chatJID types.JID, chatName st
 		MediaType:  mt,
 		MediaProto: mediaRaw,
 		ChatName:   resolvedChatName,
-	}, true
+	}
+	if mt != "view_once" {
+		addExtras(&out, evt.Message)
+	}
+	return out, true
 }
 
 func parseWebMsg(cli *whatsmeow.Client, chatJID types.JID, webMsg *waWeb.WebMessageInfo) (*events.Message, error) {

@@ -13,11 +13,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/AriOliv/whatsapp-mcp/internal/oauth"
+	appstore "github.com/AriOliv/whatsapp-mcp/internal/store"
 	"github.com/AriOliv/whatsapp-mcp/internal/wa"
 )
 
@@ -55,9 +57,9 @@ func Build(mgr *wa.Manager) *mcp.Server {
 			return done(v, nil)
 		})
 
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_audio", Description: "Send a voice/audio message (URL or base64)."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_audio", Description: "Send a voice/audio message (URL, base64 or a media id from whatsapp_create_upload), optionally as a reply (reply_to)."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendAudioArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendMedia(ctx, acct(ctx), in.Number, "audio", in.Audio, "", "", "")
+			id, err := mgr.SendMediaWith(ctx, acct(ctx), in.Number, "audio", in.Audio, "", "", "", in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -98,28 +100,44 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		})
 
 	// --- chats & messages (our own store) ---
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_find_chats", Description: "List recent conversations (from local history), newest first, each with the last message preview."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_find_chats", Description: "List recent conversations (from local history), newest first, each with the last message preview and unread_count. unread_only lists just the chats with unread messages. Unread is counted from when this server started tracking it; imported history counts as read."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in listChatsArgs) (*mcp.CallToolResult, any, error) {
-			chats, err := mgr.ListChats(ctx, acct(ctx), in.Limit)
+			unread, err := mgr.UnreadCounts(ctx, acct(ctx))
 			if err != nil {
 				return done(nil, err)
+			}
+			limit := in.Limit
+			if in.UnreadOnly {
+				limit = 500
+			}
+			chats, err := mgr.ListChats(ctx, acct(ctx), limit)
+			if err != nil {
+				return done(nil, err)
+			}
+			if in.UnreadOnly {
+				chats = slices.DeleteFunc(chats, func(c appstore.Chat) bool { return unread[c.JID] == 0 || chatKindOf(c.JID) == "status" })
+				chats = chats[:min(len(chats), clamp(in.Limit, 100, 500))]
 			}
 			jids := make([]string, 0, len(chats))
 			for _, c := range chats {
 				jids = append(jids, c.JID)
 			}
-			return done(withChatPictures(ctx, mgr, newChatsView(chats, mgr.ChatPreviews(ctx, acct(ctx), jids), accountOf(ctx, mgr))), nil)
+			return done(withChatPictures(ctx, mgr, newChatsView(chats, mgr.ChatPreviews(ctx, acct(ctx), jids), unread, accountOf(ctx, mgr))), nil)
 		})
 
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_find_messages", Description: "List messages in a chat (from local history), newest first."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_find_messages", Description: "List messages in a chat (from local history), newest first, with reactions, poll results, the message each one replies to, and for sent messages how many people got and read them. Those are only known from when this server saw them; no count means nothing was seen, not that it was not delivered. A message marked deleted was deleted for everyone by its sender or an admin; its content is kept here, so say that it was deleted when quoting it."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in listMessagesArgs) (*mcp.CallToolResult, any, error) {
 			a := acct(ctx)
 			msgs, err := mgr.ListMessages(ctx, a, in.RemoteJID, in.Limit)
 			if err != nil {
 				return done(nil, err)
 			}
+			acts, err := mgr.Activities(ctx, a, msgs, false)
+			if err != nil {
+				return done(nil, err)
+			}
 			ref := chatRef{JID: in.RemoteJID, Name: mgr.ChatName(ctx, a, in.RemoteJID)}
-			return done(newMessagesView(ref, msgs, mgr.SenderNames(ctx, a, msgs), len(msgs) == clamp(in.Limit, 50, 500)), nil)
+			return done(newMessagesView(ref, msgs, mgr.SenderNames(ctx, a, msgs), acts, len(msgs) == clamp(in.Limit, 50, 500)), nil)
 		})
 
 	mcp.AddTool(s, withUI(&mcp.Tool{
@@ -134,7 +152,7 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		return done(newReceiptView("Histórico solicitado ao celular", plural(n, "mensagem anterior", "mensagens anteriores"), mgr.ChatName(ctx, a, in.RemoteJID), nil), nil)
 	})
 
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_download_media", Description: "Download the media of a stored message (image, audio/voice note, video, document, or sticker) by its message id (from find_messages). Returns base64 data plus mimetype and a suggested filename. Only messages received or sent after media support was enabled carry downloadable media."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_download_media", Description: "Download the media of a stored message (image, audio/voice note, video, document, or sticker) by its message id (from find_messages). Returns base64 data plus mimetype and a suggested filename, so use it only to look at small files; to save a file on the user's computer use whatsapp_create_download when available. Only messages received or sent after media support was enabled carry downloadable media."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in downloadMediaArgs) (*mcp.CallToolResult, any, error) {
 			data, mime, name, err := mgr.DownloadMedia(ctx, acct(ctx), in.ID)
 			if err != nil {
@@ -149,6 +167,11 @@ func Build(mgr *wa.Manager) *mcp.Server {
 				MessageID:  in.ID,
 			}, nil)
 		})
+
+	addReadingTools(s, mgr)
+	addChatTools(s, mgr)
+	addGroupTools(s, mgr)
+	addSocialTools(s, mgr)
 
 	// --- groups ---
 	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_group_fetch_all", Description: "List joined groups (name, topic, size, flags), optionally filtered by a name query. Returns a capped page; use whatsapp_group_info or whatsapp_group_participants for one group's members."}),
@@ -202,10 +225,10 @@ func Build(mgr *wa.Manager) *mcp.Server {
 			}, nil)
 		})
 
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_group_invite_code", Description: "Get a group's invite link."}),
-		func(ctx context.Context, _ *mcp.CallToolRequest, in groupJidArgs) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_group_invite_code", Description: "Get a group's invite link. reset=true makes a new link and stops the old one from working."}),
+		func(ctx context.Context, _ *mcp.CallToolRequest, in inviteCodeArgs) (*mcp.CallToolResult, any, error) {
 			a := acct(ctx)
-			link, err := mgr.InviteLink(ctx, a, in.GroupJID, false)
+			link, err := mgr.InviteLink(ctx, a, in.GroupJID, in.Reset)
 			if err != nil {
 				return done(nil, err)
 			}
@@ -243,9 +266,9 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		})
 
 	// --- messaging extras ---
-	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_sticker", Description: "Send a sticker (webp, URL or base64)."}),
+	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_sticker", Description: "Send a sticker (webp; URL, base64 or a media id from whatsapp_create_upload), optionally as a reply (reply_to)."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendStickerArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendSticker(ctx, acct(ctx), in.Number, in.Sticker)
+			id, err := mgr.SendSticker(ctx, acct(ctx), in.Number, in.Sticker, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -255,7 +278,7 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		})
 	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_location", Description: "Send a location pin."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendLocationArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendLocation(ctx, acct(ctx), in.Number, in.Latitude, in.Longitude, in.Name, in.Address)
+			id, err := mgr.SendLocation(ctx, acct(ctx), in.Number, in.Latitude, in.Longitude, in.Name, in.Address, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -263,7 +286,7 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		})
 	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_contact", Description: "Send a contact card."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendContactArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendContact(ctx, acct(ctx), in.Number, in.FullName, in.PhoneNumber)
+			id, err := mgr.SendContact(ctx, acct(ctx), in.Number, in.FullName, in.PhoneNumber, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -273,7 +296,7 @@ func Build(mgr *wa.Manager) *mcp.Server {
 		})
 	mcp.AddTool(s, withUI(&mcp.Tool{Name: "whatsapp_send_poll", Description: "Send a poll."}),
 		func(ctx context.Context, _ *mcp.CallToolRequest, in sendPollArgs) (*mcp.CallToolResult, any, error) {
-			id, err := mgr.SendPoll(ctx, acct(ctx), in.Number, in.Name, in.Values, in.SelectableCount)
+			id, err := mgr.SendPoll(ctx, acct(ctx), in.Number, in.Name, in.Values, in.SelectableCount, in.options())
 			if err != nil {
 				return done(nil, err)
 			}
@@ -675,7 +698,8 @@ type sendMediaArgs struct {
 
 type sendAudioArgs struct {
 	Number string `json:"number"`
-	Audio  string `json:"audio" jsonschema:"URL or base64 (ogg/opus)"`
+	Audio  string `json:"audio" jsonschema:"URL, base64 or media id (ogg/opus)"`
+	extraArgs
 }
 
 type msgKey struct {
@@ -704,7 +728,8 @@ type findGroupsArgs struct {
 }
 
 type listChatsArgs struct {
-	Limit int `json:"limit,omitempty"`
+	Limit      int  `json:"limit,omitempty"`
+	UnreadOnly bool `json:"unread_only,omitempty" jsonschema:"Only chats with unread messages"`
 }
 
 type listMessagesArgs struct {
@@ -726,6 +751,11 @@ type groupJidArgs struct {
 	GroupJID string `json:"groupJid"`
 }
 
+type inviteCodeArgs struct {
+	GroupJID string `json:"groupJid"`
+	Reset    bool   `json:"reset,omitempty" jsonschema:"Revoke the current link and make a new one"`
+}
+
 type groupCreateArgs struct {
 	Subject      string   `json:"subject"`
 	Participants []string `json:"participants"`
@@ -744,7 +774,8 @@ type groupSubjectArgs struct {
 
 type sendStickerArgs struct {
 	Number  string `json:"number"`
-	Sticker string `json:"sticker" jsonschema:"URL or base64 webp"`
+	Sticker string `json:"sticker" jsonschema:"URL, base64 or media id of a webp"`
+	extraArgs
 }
 
 type sendLocationArgs struct {
@@ -753,12 +784,14 @@ type sendLocationArgs struct {
 	Longitude float64 `json:"longitude"`
 	Name      string  `json:"name,omitempty"`
 	Address   string  `json:"address,omitempty"`
+	extraArgs
 }
 
 type sendContactArgs struct {
 	Number      string `json:"number"`
 	FullName    string `json:"fullName"`
 	PhoneNumber string `json:"phoneNumber"`
+	extraArgs
 }
 
 type sendPollArgs struct {
@@ -766,6 +799,7 @@ type sendPollArgs struct {
 	Name            string   `json:"name"`
 	SelectableCount int      `json:"selectableCount"`
 	Values          []string `json:"values"`
+	extraArgs
 }
 
 type deleteMessageArgs struct {

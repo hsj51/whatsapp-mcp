@@ -20,6 +20,8 @@ export interface ChatRow {
   media_type?: string;
   from_me?: boolean;
   picture_url?: string;
+  unread_count?: number;
+  deleted?: boolean;
 }
 
 export interface MessageRow {
@@ -32,6 +34,15 @@ export interface MessageRow {
   body: string;
   media_type?: string;
   has_media?: boolean;
+  chat_name?: string;
+  /** Deleted for everyone; the content was kept. */
+  deleted?: boolean;
+  deleted_at_millis?: number;
+  reply_to?: { id: string; from?: string; body?: string; media_type?: string; deleted?: boolean };
+  reactions?: { emoji: string; from: string }[];
+  poll?: { option: string; votes: number; voters?: string[] }[];
+  delivered_count?: number;
+  read_count?: number;
 }
 
 export interface ContactRow {

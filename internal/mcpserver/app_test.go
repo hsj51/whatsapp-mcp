@@ -64,8 +64,8 @@ func TestViewsCarryTheirKind(t *testing.T) {
 		want string
 		v    any
 	}{
-		{kindChats, newChatsView(nil, nil, nil)},
-		{kindMessages, newMessagesView(chatRef{JID: "x@s.whatsapp.net"}, nil, nil, false)},
+		{kindChats, newChatsView(nil, nil, nil, nil)},
+		{kindMessages, newMessagesView(chatRef{JID: "x@s.whatsapp.net"}, nil, nil, nil, false)},
 		{kindNumbers, newNumbersView(nil)},
 		{kindSent, newSentView("id", "5521@s.whatsapp.net", "text", "oi")},
 		{kindReceipt, newReceiptView("feito", "", "", nil)},
@@ -110,7 +110,7 @@ func TestChatsViewMergesPreviews(t *testing.T) {
 		"a@s.whatsapp.net": {Body: "oi, tudo bem?", FromMe: true},
 		"b@g.us":           {MediaType: "image"},
 	}
-	v := newChatsView(chats, previews, nil)
+	v := newChatsView(chats, previews, map[string]int{}, nil)
 	if v.Total != 2 {
 		t.Fatalf("total = %d, want 2", v.Total)
 	}
@@ -128,7 +128,7 @@ func TestMessagesViewFlagsMediaAndNamesSenders(t *testing.T) {
 		{ID: "1", SenderJID: "x@s.whatsapp.net", Body: "texto"},
 		{ID: "2", SenderJID: "x@s.whatsapp.net", MediaType: "audio"},
 	}
-	v := newMessagesView(chatRef{JID: "g@g.us", Kind: "group"}, msgs, map[string]string{"x@s.whatsapp.net": "Bruno"}, true)
+	v := newMessagesView(chatRef{JID: "g@g.us", Kind: "group"}, msgs, map[string]string{"x@s.whatsapp.net": "Bruno"}, nil, true)
 	if v.Msgs[0].HasMedia {
 		t.Error("text message must not be flagged as media")
 	}
