@@ -2,6 +2,7 @@ package wa
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,7 +48,7 @@ func (m *Manager) UpdateChat(ctx context.Context, account, chat, action string, 
 	if err != nil {
 		return err
 	}
-	if err := cli.SendAppState(ctx, patch); err != nil {
+	if err := sendAppState(ctx, cli, patch); err != nil {
 		return err
 	}
 	acct := m.acct(account)
@@ -59,6 +60,36 @@ func (m *Manager) UpdateChat(ctx context.Context, account, chat, action string, 
 		return m.store.DeleteChat(ctx, acct, chats, time.Now().UnixMilli())
 	}
 	return nil
+}
+
+// sendAppState sends a settings change. When the stored copy of the settings no
+// longer matches WhatsApp's, whatsmeow refuses every later change, so the copy
+// is fetched again; if even that does not add up, the phone is asked for one.
+func sendAppState(ctx context.Context, cli *whatsmeow.Client, patch appstate.PatchInfo) error {
+	return withRepair(
+		func() error { return cli.SendAppState(ctx, patch) },
+		func() error { return cli.FetchAppState(ctx, patch.Type, true, false) },
+		func() error {
+			_, err := cli.SendPeerMessage(ctx, whatsmeow.BuildAppStateRecoveryRequest(patch.Type))
+			return err
+		})
+}
+
+func withRepair(send, refetch, askPhone func() error) error {
+	err := send()
+	if !errors.Is(err, appstate.ErrMismatchingLTHash) {
+		return err
+	}
+	if err = refetch(); err == nil {
+		return send()
+	}
+	if !errors.Is(err, appstate.ErrMismatchingLTHash) {
+		return fmt.Errorf("refreshing the chat settings failed: %w", err)
+	}
+	if err = askPhone(); err != nil {
+		return fmt.Errorf("asking the phone for the chat settings failed: %w", err)
+	}
+	return errors.New("the chat settings are out of sync; asked the phone for a fresh copy, so keep it online and try again in a minute")
 }
 
 func chatPatch(jid types.JID, last *appstore.Message, action string, muteFor time.Duration) (appstate.PatchInfo, error) {
@@ -106,7 +137,7 @@ func (m *Manager) StarMessage(ctx context.Context, account, msgID string, star b
 	if err != nil {
 		return err
 	}
-	return cli.SendAppState(ctx, patch)
+	return sendAppState(ctx, cli, patch)
 }
 
 func starPatch(msg appstore.Message, star bool) (appstate.PatchInfo, error) {

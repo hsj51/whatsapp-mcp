@@ -3,10 +3,12 @@ package wa
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
 
+	"go.mau.fi/whatsmeow/appstate"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 
@@ -112,6 +114,33 @@ func TestPrivacyRulesMatchWhatIsShown(t *testing.T) {
 	for _, bad := range [][2]string{{"nope", "all"}, {"read_receipts", "contacts"}, {"last_seen", "contact_blacklist"}} {
 		if _, err := m.SetPrivacy(context.Background(), "a", bad[0], bad[1]); err == nil {
 			t.Errorf("%v accepted", bad)
+		}
+	}
+}
+
+func TestSettingsOutOfSyncAreRepaired(t *testing.T) {
+	bad, other := fmt.Errorf("conflict: %w", appstate.ErrMismatchingLTHash), errors.New("offline")
+	for name, c := range map[string]struct {
+		first, refetch error
+		want           string // calls made
+		ok             bool
+	}{
+		"in sync":         {nil, nil, "s", true},
+		"other error":     {other, nil, "s", false},
+		"refetch repairs": {bad, nil, "srs", true},
+		"refetch fails":   {bad, other, "sr", false},
+		"needs the phone": {bad, bad, "srp", false},
+	} {
+		calls := ""
+		err := withRepair(func() error {
+			calls += "s"
+			if calls == "s" {
+				return c.first
+			}
+			return nil
+		}, func() error { calls += "r"; return c.refetch }, func() error { calls += "p"; return nil })
+		if calls != c.want || (err == nil) != c.ok {
+			t.Errorf("%s: calls %q, err %v", name, calls, err)
 		}
 	}
 }

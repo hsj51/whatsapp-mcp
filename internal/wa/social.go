@@ -142,7 +142,7 @@ func (m *Manager) SetProfileName(ctx context.Context, account, name string) erro
 	if err != nil {
 		return err
 	}
-	return cli.SendAppState(ctx, appstate.BuildSettingPushName(name))
+	return sendAppState(ctx, cli, appstate.BuildSettingPushName(name))
 }
 
 // live holds what is only true for a moment: who is online or typing, and
